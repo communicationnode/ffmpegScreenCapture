@@ -14,19 +14,20 @@
         <Border Background="#FF2B2B2B" BorderThickness="5,5,5,5">
             <StackPanel Orientation="Vertical">
                 <StackPanel Orientation="Horizontal">
-                    <Expander Header="Качество">
-                        <StackPanel Orientation="Vertical" Margin="0">
+                    <Expander x:Name="expander_screen_quality" Header="Качество">
+                        <StackPanel Orientation="Horizontal" Margin="0">
                             <Button x:Name="btn_quality_1_to_1" Content="1:1" Width="64" Height="32"/>
                             <Button x:Name="btn_quality_2_to_1" Content="2:1" Width="64" Height="32"/>
                             <Button x:Name="btn_quality_4_to_1" Content="4:1" Width="64" Height="32"/>
                             <Button x:Name="btn_quality_8_to_1" Content="8:1" Width="64" Height="32"/>
                             <Button x:Name="btn_quality_16_to_1" Content="16:1" Width="64" Height="32"/>
+                            <Button x:Name="btn_quality_32_to_1" Content="32:1" Width="64" Height="32"/>
                         </StackPanel>
                     </Expander>
                 </StackPanel>
                 <TextBlock Background="{x:Null}" x:Name="debug" Foreground="#FFCACACA"></TextBlock>
-                <Image x:Name="imgs" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
-                
+                <Image x:Name="imgs" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality"/>
+
             </StackPanel>
         </Border>
     </Grid>
