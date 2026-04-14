@@ -1,6 +1,4 @@
-﻿using ComChat.Views.Pages;
-using ComChat.Views.Windows;
-using Microsoft.Extensions.DependencyInjection;
+﻿using ComChat.Views.Windows;
 using Microsoft.Extensions.Hosting;
 using Wpf.Ui;
 
