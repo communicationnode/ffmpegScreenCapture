@@ -9,7 +9,9 @@ using Microsoft.Extensions.Hosting;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Windows.Interop;
 using System.Windows.Threading;
+using Unosquare.FFME.Common;
 using Wpf.Ui;
 using Wpf.Ui.DependencyInjection;
 
@@ -70,6 +72,8 @@ namespace ComChat
         private async void OnStartup(object sender, StartupEventArgs e)
         {
             await _host.StartAsync();
+            
+            Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Idle;
         }
 
         /// <summary>

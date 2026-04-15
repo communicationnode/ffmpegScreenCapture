@@ -1,26 +1,25 @@
 ﻿using ComChat.ViewModels.Windows;
+using System.Runtime.CompilerServices;
 using Wpf.Ui;
 using Wpf.Ui.Abstractions;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
 
-namespace ComChat.Views.Windows
-{
-    public partial class MainWindow : INavigationWindow
-    {
+namespace ComChat.Views.Windows {
+    public partial class MainWindow : INavigationWindow {
         public MainWindowViewModel ViewModel { get; }
-
+        public static MainWindow singletione { get; private set; }
         public MainWindow(
             MainWindowViewModel viewModel,
             INavigationViewPageProvider navigationViewPageProvider,
             INavigationService navigationService
-        )
-        {
+
+        ) {
             ViewModel = viewModel;
             DataContext = this;
-
+            singletione = this;
             SystemThemeWatcher.Watch(this);
-
+            
             InitializeComponent();
             SetPageService(navigationViewPageProvider);
 
@@ -44,22 +43,23 @@ namespace ComChat.Views.Windows
         /// <summary>
         /// Raises the closed event.
         /// </summary>
-        protected override void OnClosed(EventArgs e)
-        {
+        protected override void OnClosed(EventArgs e) {
             base.OnClosed(e);
 
             // Make sure that closing this window will begin the process of closing the application.
             Application.Current.Shutdown();
         }
 
-        INavigationView INavigationWindow.GetNavigation()
-        {
+        INavigationView INavigationWindow.GetNavigation() {
             throw new NotImplementedException();
         }
 
-        public void SetServiceProvider(IServiceProvider serviceProvider)
-        {
+        public void SetServiceProvider(IServiceProvider serviceProvider) {
             throw new NotImplementedException();
+        }
+
+        public static void SetTitle(in string title) {
+            singletione.Title = title;
         }
     }
 }
