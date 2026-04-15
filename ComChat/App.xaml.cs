@@ -8,10 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using System.Diagnostics;
 using System.IO;
-using System.Reflection;
-using System.Windows.Interop;
 using System.Windows.Threading;
-using Unosquare.FFME.Common;
 using Wpf.Ui;
 using Wpf.Ui.DependencyInjection;
 
