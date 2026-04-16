@@ -70,14 +70,16 @@ internal sealed class FFMPEGProcessService {
 
         Memory<byte> readBuffer = new byte[64 * 1024]; //64kb
 
-        while (!process.HasExited) {
-            int readedBytes = pipeStream.Read(readBuffer.Span);
+        unchecked {
+            while (!process.HasExited) {
+                int readedBytes = pipeStream.Read(readBuffer.Span);
 
-            if (readedBytes == 0) {
-                return;
+                if (readedBytes == 0) {
+                    return;
+                }
+
+                OnStreamDataReceived(readedBytes, readBuffer.Slice(0, readedBytes));
             }
-
-            OnStreamDataReceived(readedBytes, readBuffer.Slice(0, readedBytes));
         }
     }
 
