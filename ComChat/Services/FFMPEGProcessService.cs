@@ -56,12 +56,12 @@ internal sealed class FFMPEGProcessService {
     public void StartProcess() {
         unchecked {
             ProcessStartInfo psi = new ProcessStartInfo {
-                FileName = ffmpegPath,
-                Arguments = ffmpegArgs,
-                UseShellExecute = false,
+                WorkingDirectory = Path.Combine("Resources", "ffmpeg"),
                 RedirectStandardOutput = true,
+                UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = Path.Combine("Resources", "ffmpeg")
+                FileName = ffmpegPath,
+                Arguments = ffmpegArgs
             };
 
             process = new Process { StartInfo = psi };
@@ -84,12 +84,8 @@ internal sealed class FFMPEGProcessService {
             }
         }
     }
-    public void SelectQuality(in int quality) {
-        frameQuality = quality;
-    }
-    public WriteableBitmap MakeWriteableMipMap() {
-        return new WriteableBitmap(outputWidth, outputHeight, 96, 96, PixelFormats.Bgr24, BitmapPalettes.WebPalette);
-    }
+    public void SelectQuality(in int quality) => frameQuality = quality;
+    public WriteableBitmap MakeWriteableMipMap() => new WriteableBitmap(outputWidth, outputHeight, 96, 96, PixelFormats.Bgr24, BitmapPalettes.WebPalette);
 
     private string GetMode(in FFmpegMode mode, in int outputWidth, in int outputHeight) {
         switch (mode) {
