@@ -25,5 +25,4 @@ A desktop streaming program based on FFmpeg.
 - [SixLabors.ImageSharp](https://github.com/SixLabors/ImageSharp);
 - [WPF-UI](https://github.com/lepoco/wpfui);
 - [WPF-UI.DependencyInjection](https://github.com/lepoco/wpfui);
-
-* [FFME.Windows](https://github.com/unosquare/ffmediaelement)
+- [FFME.Windows](https://github.com/unosquare/ffmediaelement)

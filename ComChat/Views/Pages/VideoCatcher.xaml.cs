@@ -18,7 +18,7 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     public DataViewModel ViewModel { get; }
 
     private WriteableBitmap writeableBitmap;
-    private System.Timers.Timer frameUpdateTimer = new System.Timers.Timer(23);
+    private System.Timers.Timer frameUpdateTimer = new System.Timers.Timer(12);
 
     private readonly Queue<byte[]> receivedBuffers = new Queue<byte[]>();
 
