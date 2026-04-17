@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -32,7 +33,7 @@ internal sealed class FFMPEGProcessService {
     // --------------------------------------------------------------
     public FFMPEGProcessService(in int outputWidth = 1360, in int outputHeight = 768) {
 
-        
+
         this.outputWidth = outputWidth;
         this.outputHeight = outputHeight;
 
@@ -51,34 +52,35 @@ internal sealed class FFMPEGProcessService {
     // --------------------------------------------------------------
     // Methods
     // --------------------------------------------------------------
+    [SkipLocalsInit]
     public void StartProcess() {
-        ProcessStartInfo psi = new ProcessStartInfo {
-            FileName = ffmpegPath,
-            Arguments = ffmpegArgs,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.Combine("Resources", "ffmpeg")
-        };
-
-        process = new Process { StartInfo = psi };
-        process.Start();
-        process.PriorityClass = ProcessPriorityClass.Idle;
-
-        //THIS SHIT FIX BASESTREAM BUFFER OVERFLOW <-------- !!!!!
-        Stream pipeStream = process.StandardOutput.BaseStream;
-
-        Memory<byte> readBuffer = new byte[64 * 1024]; //64kb
-
         unchecked {
-            while (!process.HasExited) {
-                int readedBytes = pipeStream.Read(readBuffer.Span);
+            ProcessStartInfo psi = new ProcessStartInfo {
+                FileName = ffmpegPath,
+                Arguments = ffmpegArgs,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+                WorkingDirectory = Path.Combine("Resources", "ffmpeg")
+            };
 
-                if (readedBytes == 0) {
+            process = new Process { StartInfo = psi };
+            process.Start();
+            process.PriorityClass = ProcessPriorityClass.Idle;
+
+            //THIS SHIT FIX BASESTREAM BUFFER OVERFLOW <-------- !!!!!
+            Stream pipeStream = process.StandardOutput.BaseStream;
+
+            Memory<byte> readBuffer = new byte[64 * 1024]; //64kb
+
+            while (!process.HasExited) {
+                ValueTask<int> readedBytes = pipeStream.ReadAsync(readBuffer);
+
+                if (readedBytes.Result == 0) {
                     return;
                 }
 
-                OnStreamDataReceived(readedBytes, readBuffer.Slice(0, readedBytes));
+                OnStreamDataReceived(readedBytes.Result, readBuffer.Slice(0, readedBytes.Result));
             }
         }
     }

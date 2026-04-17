@@ -19,14 +19,14 @@ namespace ComChat.ViewModels.Windows
             },
             new NavigationViewItem()
             {
-                Content = "Data",
-                Icon = new SymbolIcon { Symbol = SymbolRegular.DataHistogram24 },
-                TargetPageType = typeof(Views.Pages.DataPage)
+                Content = "Video Screen",
+                Icon = new SymbolIcon { Symbol = SymbolRegular.Desktop24 },
+                TargetPageType = typeof(Views.Pages.ScreenTranslation)
             },
             new NavigationViewItem()
             {
-                Content = "Screen",
-                Icon = new SymbolIcon { Symbol = SymbolRegular.DataHistogram24 },
+                Content = "Jpeg Screen",
+                Icon = new SymbolIcon { Symbol = SymbolRegular.Desktop24 },
                 TargetPageType = typeof(Views.Pages.VideoCatcher)
             }
         };
