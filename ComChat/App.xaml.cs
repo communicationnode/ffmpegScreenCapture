@@ -26,11 +26,11 @@ namespace ComChat {
             .CreateDefaultBuilder()
             .ConfigureAppConfiguration(c => { c.SetBasePath(Path.GetDirectoryName(AppContext.BaseDirectory)); })
             .ConfigureServices((context, services) => {
-                services.AddNavigationViewPageProvider();
-
-                services.AddHostedService<ApplicationHostService>();
-
                 unchecked {
+                    services.AddNavigationViewPageProvider();
+
+                    services.AddHostedService<ApplicationHostService>();
+
                     // Theme manipulation
                     services.AddSingleton<IThemeService, ThemeService>();
                     // TaskBar manipulation
@@ -64,7 +64,9 @@ namespace ComChat {
         /// Occurs when the application is loading.
         /// </summary>
         private async void OnStartup(object sender, StartupEventArgs e) {
-            await _host.StartAsync();
+            unchecked {
+                await _host.StartAsync();
+            }
 
             Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Idle;
         }

@@ -1,13 +1,11 @@
-﻿using ComChat.Resources;
+﻿using System.Timers;
 using ComChat.Services;
 using ComChat.ViewModels.Pages;
-using SixLabors.ImageSharp.Advanced;
-using SixLabors.ImageSharp.PixelFormats;
-using System.Collections.Immutable;
-using System.Runtime.CompilerServices;
-using System.Timers;
-using System.Windows.Media.Imaging;
 using Wpf.Ui.Abstractions.Controls;
+using System.Windows.Media.Imaging;
+using SixLabors.ImageSharp.Advanced;
+using System.Runtime.CompilerServices;
+using SixLabors.ImageSharp.PixelFormats;
 
 namespace ComChat.Views.Pages;
 public partial class VideoCatcher : INavigableView<DataViewModel> {
@@ -17,23 +15,25 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     // Variables
     // --------------------------------------------------------------
     public DataViewModel ViewModel { get; }
-    private WriteableBitmap writeableBitmap;
 
-    private System.Timers.Timer frameUpdateTimer = new System.Timers.Timer(12);
+
+    private WriteableBitmap writeableBitmap;
+    private System.Timers.Timer frameUpdateTimer = new System.Timers.Timer(8);
+
     private FFMPEGProcessService ffmpegService { get; set; }
+    private Queue<byte[]> receivedBuffers = new Queue<byte[]>();
+    private DateTime lastFrameDateTime = DateTime.Now;
 
     private byte[] frameBuffer;
     private byte[] frameReady;
     private int totalBytes = 0;
     private int bytesAwaitToEnd = 0;
     private int offset = 0;
+    private int fps = 0;
+    private int fpsPerSeconds = 0;
     private int dispatcherEvents = 0;
     private bool frameFullRendered = true;
-    private int fps = 0;
-    private int kbPerSecond = 0;
-    private Queue<byte[]> receivedBuffers = new Queue<byte[]>();
 
-    private DateTime lastFrame = DateTime.Now;
 
     // --------------------------------------------------------------
     // Constructor
@@ -52,7 +52,7 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     private void Start() {
         BindQualityButtons();
 
-        ffmpegService = new FFMPEGProcessService(1920, 1080);
+        ffmpegService = new FFMPEGProcessService(FFmpegMode.RawVideo, 1600, 900);
         frameBuffer = new byte[ffmpegService.frameSize];
         frameReady = new byte[ffmpegService.frameSize];
 
@@ -60,10 +60,10 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
 
 
         /*ffmpeg start process*/
-        new Thread(StartFfmpegProcess) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+        new Thread(StartFfmpegProcess) { IsBackground = true, Priority = ThreadPriority.Lowest }.Start();
 
         /* start frame render timer*/
-        new Thread(StartFrameRenderTimer) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
+        new Thread(StartFrameRenderTimer) { IsBackground = true, Priority = ThreadPriority.Lowest }.Start();
 
         /*ffmpeg data receiver*/
         new Thread(ReceiveFfmpegData) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
@@ -123,8 +123,15 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
 
     [SkipLocalsInit]
     private void RenderImageFrame(object? obj, ElapsedEventArgs args) {
+        if ((DateTime.Now -lastFrameDateTime).Seconds > 1) {
+            lastFrameDateTime = DateTime.Now;
+            fpsPerSeconds = fps;
+            fps = 0;
+        }
         unchecked {
-            if (dispatcherEvents > 0) { dispatcherEvents--; return; }
+
+
+            if (dispatcherEvents > 1) { dispatcherEvents--; return; }
 
             if (!frameFullRendered) { return; }
 
@@ -137,9 +144,9 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
                 dispatcherEvents++;
 
                 unsafe {
-                    using SixLabors.ImageSharp.Image<Rgb24> image = SixLabors.ImageSharp.Image.Load<Rgb24>(jpeg.Span.Slice(0,(int)jpegBufferLength));
+                    using SixLabors.ImageSharp.Image<Rgb24> image = SixLabors.ImageSharp.Image.Load<Rgb24>(jpeg.Span.Slice(0, (int)jpegBufferLength));
                     writeableBitmap.Lock();
-                    //try {
+
                     byte* destPtr = (byte*)writeableBitmap.BackBuffer.ToPointer();
                     int stride = writeableBitmap.BackBufferStride;
                     int width = ffmpegService.outputWidth;
@@ -165,17 +172,14 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
                     }
 
                     writeableBitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
-                    //}
-                    //finally {
                     writeableBitmap.Unlock();
-                    //}
 
                 }
 
-
-                /*debug.Text = $"framebuffer: {frameBuffer.Length / 1024.0f} kb; readed: {totalBytes / 1024.0f} kb, offset: {totalBytes}, events: {dispatcherEvents}, compressed: {jpegSize / 1024.0f} Kb";*/
-                debug.Text = $"framebuffer: {frameBuffer.Length / 1024.0f} kb; events: {dispatcherEvents}; compressed: {jpegSize / 1024.0f} Kb";
+                debug.Text = $"framebuffer: {frameBuffer.Length / 1024.0f} kb; fps: {fpsPerSeconds}; events: {dispatcherEvents}; compressed: {Math.Round(jpegSize / 1024.0f, 3)} Kb";
                 frameFullRendered = true;
+                fps++;
+
             }, System.Windows.Threading.DispatcherPriority.Render);
         }
     }

@@ -6,6 +6,11 @@ using System.Windows.Media.Imaging;
 
 namespace ComChat.Services;
 
+internal enum FFmpegMode {
+    RawVideo = 0,
+    H264 = 1
+}
+
 internal sealed class FFMPEGProcessService {
 
     // --------------------------------------------------------------
@@ -24,14 +29,13 @@ internal sealed class FFMPEGProcessService {
 
     // frame parameters
     public int frameQuality { get; private set; } = 1;
-
     public event Action<int, Memory<byte>> OnStreamDataReceived = delegate { };
 
 
     // --------------------------------------------------------------
     // Constructor
     // --------------------------------------------------------------
-    public FFMPEGProcessService(in int outputWidth = 1360, in int outputHeight = 768) {
+    public FFMPEGProcessService(in FFmpegMode mode = FFmpegMode.RawVideo, in int outputWidth = 1360, in int outputHeight = 768) {
 
 
         this.outputWidth = outputWidth;
@@ -39,11 +43,7 @@ internal sealed class FFMPEGProcessService {
 
         // configuration construct
         ffmpegPath = Path.Combine("Resources", "ffmpeg", "ffmpeg.exe");
-        ffmpegArgs = $@"-filter_complex ""ddagrab=framerate=30:draw_mouse=1,hwdownload,format=bgra,scale={outputWidth}:{outputHeight}"" " +
-        @"-avioflags direct -flush_packets 1 -fps_mode vfr -fflags nobuffer -flags low_delay " +
-        @"-f rawvideo -pix_fmt bgr24 " +
-        @"pipe:1";
-
+        ffmpegArgs = GetMode(mode, outputWidth, outputHeight);
         frameSize = outputWidth * outputHeight * 3;
 
         AppDomain.CurrentDomain.ProcessExit += (obj, args) => { process?.Kill(); };
@@ -66,7 +66,7 @@ internal sealed class FFMPEGProcessService {
 
             process = new Process { StartInfo = psi };
             process.Start();
-            process.PriorityClass = ProcessPriorityClass.Idle;
+            process.PriorityClass = ProcessPriorityClass.BelowNormal;
 
             //THIS SHIT FIX BASESTREAM BUFFER OVERFLOW <-------- !!!!!
             Stream pipeStream = process.StandardOutput.BaseStream;
@@ -84,7 +84,6 @@ internal sealed class FFMPEGProcessService {
             }
         }
     }
-
     public void SelectQuality(in int quality) {
         frameQuality = quality;
     }
@@ -92,6 +91,28 @@ internal sealed class FFMPEGProcessService {
         return new WriteableBitmap(outputWidth, outputHeight, 96, 96, PixelFormats.Bgr24, BitmapPalettes.WebPalette);
     }
 
+    private string GetMode(in FFmpegMode mode, in int outputWidth, in int outputHeight) {
+        switch (mode) {
+
+            case FFmpegMode.RawVideo:
+                return $@"-filter_complex ""ddagrab=framerate=30:draw_mouse=1,hwdownload,format=bgra,scale={outputWidth}:{outputHeight}"" " +
+                        @"-avioflags direct -flush_packets 1 -fps_mode vfr -fflags nobuffer -flags low_delay " +
+                        @"-f rawvideo -pix_fmt bgr24 " +
+                        @"pipe:1";
+
+            case FFmpegMode.H264:
+                return $@"-filter_complex ""ddagrab=framerate=30:draw_mouse=1,hwdownload,format=bgra,scale={outputWidth}:{outputHeight}"" " +
+                        @"-avioflags direct -flush_packets 1 -fps_mode vfr -fflags nobuffer -flags low_delay " +
+                        @"-f rawvideo -pix_fmt bgr24 " +
+                        @"pipe:1";
+
+            default:
+                return $@"-filter_complex ""ddagrab=framerate=30:draw_mouse=1,hwdownload,format=bgra,scale={outputWidth}:{outputHeight}"" " +
+                        @"-avioflags direct -flush_packets 1 -fps_mode vfr -fflags nobuffer -flags low_delay " +
+                        @"-f rawvideo -pix_fmt bgr24 " +
+                        @"pipe:1";
+        }
+    }
 
     ~FFMPEGProcessService() {
         try {
