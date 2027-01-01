@@ -24,11 +24,12 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
 |---|---|---|
 | **Video Screen** | `Views/Pages/VideoCatcher` | zero-latency H.264: gdigrab → NV12 → H.264 → декодер → `WriteableBitmap` |
 | **Jpeg Screen** | `Views/Pages/ScreenTranslation` | raw RGB24 → JPEG (ImageSharp) → кадр |
-| **UDP Video** | `Views/Pages/UdpVideoPage` | приём UDP LAN-потока (сборка кадров) → `WriteableBitmap` |
+| **UDP Video** | `Views/Pages/UdpVideoPage` | приём H.264 по UDP → сборка access units → `LowLatencyH264Decoder` → `WriteableBitmap` |
 
-Дополнительно продюсер Video Screen **вещает отрисованный поток по UDP в LAN**
-(broadcast/unicast), а страница UDP Video его принимает — замкнутый end-to-end
-контур «захват → кодирование → LAN → рендер» внутри одного приложения.
+Дополнительно продюсер Video Screen **вещает закодированный H.264-поток по UDP
+в LAN** (broadcast/unicast), а страница UDP Video его принимает и декодирует —
+замкнутый end-to-end контур «захват → кодирование → LAN → декодирование → рендер»
+внутри одного приложения.
 
 ---
 
@@ -76,29 +77,79 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
   выходной `MemoryStream` переиспользуется, вход оборачивается в `Image<Rgb24>`
   **без копии пикселей**; JPEG в YCbCr 4:1:0. Кнопки качества меняют q.
 
-### 4. UDP LAN интерфейс — MemoryPack + AOT
+### 4. UDP LAN интерфейс — транспорт H.264 (Annex-B)
 - `Services/UdpLanVideoService`:
-  - `UdpVideoChunkHeader` — `[MemoryPackable] partial class`; сериализуется
-    **source-generated сериализатором MemoryPack** → AOT-safe, без рефлексии.
-    Поля: magic `"CHVM"`, версия, формат, seq, FrameId, ChunkIndex/ChunkCount,
-    Width/Height, CaptureTicks.
-  - `UdpLanVideoPublisher` — BGR24-кадр режется на сегменты по 1400 байт
-    (в пределах MTU); разметка дейтаграммы
-    `[2 байта длины заголовка][MemoryPack-заголовок][payload]`; отправка
-    broadcast/unicast (`Start(host, port, localBind)`); копия в пул-буфер +
-    фоновый отправитель; при отставании очереди (8 кадров) старые дропаются —
-    вывод живой, задержка не накапливается.
-  - `UdpLanVideoReceiver` — слушает порт, собирает сегменты кадров, отдаёт
-    цельные BGR24-кадры событием `FrameReceived`; неполные кадры отбрасываются;
-    приёмный буфер сокета 8 МБ.
-- Проверено: loopback-тест побайтовой целостности (PASS), пропускная способность
-  (unicast 1080p@30fps — 60/60 кадров; broadcast на виртуализованных сетях медленнее).
+  - По сети передаётся **закодированный H.264 access unit** (Annex-B пакет
+    энкодера, тот же, что идёт в `LowLatencyH264Decoder`), а не готовый
+    BGR24-кадр. Трафик падает на порядки (Mbps вместо Гбит/с), копирование и
+    пофрагментная нарезка сырого кадра в UI-потоке убраны.
+  - `UdpVideoChunkHeader` — фиксированный 40-байтный заголовок, вручную через
+    `BinaryPrimitives` (little-endian, без аллокаций и рефлексии): magic
+    `"CHVM"`, версия 2, формат 1 (H.264 Annex-B), flags (bit0 = keyframe),
+    seq, FrameId, ChunkIndex/ChunkCount, PacketBytes, ChunkSize, CaptureTicks.
+  - `UdpLanVideoPublisher` — принимает пакеты энкодера
+    (`Publish(IntPtr/byte[], length, keyframe, captureTicks)`), копирует в
+    пул-буфер и отдаёт фоновому отправителю; режет на фрагменты по 1400 байт
+    (40 + 1400 = 1440 < MTU 1472); шлёт через сырой `Socket`
+    (`SendTo` span-перегрузка, переиспользуемый буфер дейтаграммы);
+    broadcast/unicast (`Start(host, port, localBind)`), буфер отправки 4 МБ.
+    При переполнении очереди (8 пакетов): keyframe замещает очередь,
+    P-пакет дропается; разрыв в `FrameId` сигнализирует приёмнику о потере.
+    Счётчики: `SentPackets / DroppedPackets / SentDatagrams / SentBytes`.
+  - `UdpLanVideoReceiver` — сырой `Socket`, переиспользуемый буфер приёма,
+    приёмный буфер сокета 8 МБ; фрагменты копируются сразу в арендованный
+    пул-буфер пакета по смещению `ChunkIndex * ChunkSize` (битовая карта
+    дублей, финальной склейки нет). Готовый пакет отдаётся событием
+    `PacketReceived(UdpLanVideoPacket)`, потеря — событием `PacketLost`
+    (недобранные пакеты, разрыв `FrameId`).
+- Проверено loopback-тестом: побайтовая целостность 120 пакетов
+  (до 300 КБ, keyframe/P-флаги) и срабатывание `PacketLost` на пропущенном
+  фрагменте и разрыве нумерации (PASS).
 
 ### 5. UDP Video — страница чтения потока
-- `Views/Pages/UdpVideoPage`: поле порта (дефолт 41999), кнопки Start/Stop,
-  статистика `fps / received / lost / running / port`; приёмник стартует при
-  показе страницы и останавливается при уходе; newest-кадр копируется в
-  `WriteableBitmap` на тике рендера WPF (коалесинг через `renderPending`).
+- `Views/Pages/UdpVideoPage`: поле порта (дефолт 41999), кнопки Start/Stop;
+  `UdpLanVideoReceiver` → `PacketReceived` → `LowLatencyH264Decoder.Enqueue`
+  (копия в пул-буфер), `PacketLost` → `NotifyLoss` (сброс очереди и ожидание
+  следующего keyframe); `FrameReady` → коалесинг `renderPending` →
+  `RenderLatestFrame` на UI-потоке (`CopyLatestFrame` прямо в backbuffer
+  `WriteableBitmap`). Статистика: `fps / packets / lost / dgram / decoded /
+  decDropped / queue / pipeline / decode / running / port`.
+
+### 5.1. Доп. LAN-трансляция для VLC (MPEG-TS over UDP)
+- Разрешение: `Settings` → «LAN streaming» → чекбокс «Разрешить доп.
+  LAN-трансляцию для VLC» (`SettingsViewModel.VlcStreamEnabled`).
+  Настройка хранится в `%LocalAppData%\ComChat\settings.json`
+  (`Services/LanStreamSettings`, singleton в DI, событие `Changed`).
+- `Services/LanMpegTsPublisher`: те же H.264 Annex-B пакеты энкодера
+  (`OnH264Packet` в `VideoCatcher`) муксятся в MPEG-TS через `avformat`
+  (`avformat_alloc_output_context2(..., "mpegts", null)`), вывод идёт через
+  кастомный `AVIOContext` write-callback прямо в UDP-сокет. Буфер AVIO =
+  7×188 = 1316 байт (7 TS-пакетов в дейтаграмме), `avio_flush` после каждого
+  кадра. SPS/PPS из первого keyframe извлекаются в Annex-B extradata.
+  PTS/DTS в 90 кГц из `captureTicks`. Включение/выключение настройки на лету
+  стартует/останавливает паблишер; рестарт качества пересоздаёт его с новым
+  разрешением.
+- Адресация (`LanStreamSettings.ResolveVlcEndpoints`): пустой `VlcTargetHost`
+  = directed broadcast каждого активного IPv4-интерфейса (например
+  `192.168.31.255`) + `255.255.255.255`; заданный адрес (один или список
+  через запятую) = unicast. Порт настраивается (`VlcPort`, дефолт 42000).
+  Каждая дейтаграмма рассылается на все конечные точки.
+- Скан LAN-устройств в Settings (`Services/LanDeviceScanner`): кнопка
+  «Сканировать LAN» → ping-sweep /24 подсетей активных IPv4-интерфейсов
+  (64 потока, таймаут 350 мс) + таблица ARP через `GetIpNetTable`
+  (устройства без ответа на ICMP видны по ARP) + обратный DNS с таймаутом
+  450 мс; список `IP / имя / MAC / интерфейс`, клик по строке подставляет IP
+  в «Адрес получателя». Проверено: телефон `192.168.31.31` найден за ~2.3 с.
+- VLC (ПК): `vlc udp://@:42000`. VLC (Android): «Новый поток» →
+  `udp://@:42000` — **без IP ПК в адресе**: `@` перед адресом заставляет VLC
+  привязать сокет к этому адресу, а IP ПК телефону не принадлежит → ошибка
+  «некоторые медиафайлы не могут быть воспроизведены». `@:42000` = слушать
+  все интерфейсы. Если broadcast не доходит — указать в Settings IP телефона
+  (unicast). При первом включении Windows Firewall может запросить доступ
+  для ComChat (разрешить для частных/доменных сетей).
+- Проверено: `h264_nvenc` → `LanMpegTsPublisher` → UDP loopback → захват
+  дейтаграмм → демукс/декод FFmpeg: 88/88 пакетов, 119 дейтаграмм,
+  все дейтаграммы кратны 188 байт с sync 0x47, H.264 320x240 (PASS).
 
 ### 6. Рендер и отладка
 - Все видеовыходы — событийный рендер: `FrameReady`/`FrameReceived` → коалесинг →
@@ -115,7 +166,6 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
 ## Библиотеки (актуальный состав `ComChat.csproj`)
 
 - **FFmpeg.AutoGen 4.4.0** — managed-биндинги нативного FFmpeg 4.4 (захват/декод/кодирование/sws).
-- **MemoryPack 1.9.2** — AOT-safe сериализация заголовков UDP-сегментов (source generator).
 - **SixLabors.ImageSharp 3.1.12** — JPEG-кодирование кадров (Jpeg Screen).
 - **WPF-UI 4.2.0** + **WPF-UI.DependencyInjection 4.2.0** — Fluent UI, NavigationView, DI-страницы.
 - **Microsoft.Extensions.Hosting 10.0.1** — generic host, DI-контейнер, конфигурация.
@@ -143,8 +193,9 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
 - [x] Синхронизация кадров с реальным временем: pts по wallClock, gop = fps,
    backpressure-дропы при отставании консюмера.
    
-- [x] UDP LAN интерфейс видеопотока на MemoryPack + AOT (publisher + receiver).
-- [x] GUI-страница «UDP Video» для чтения LAN-потока (порт, Start/Stop, статистика, рендер).
+- [x] UDP LAN транспорт закодированного H.264 (Annex-B, фрагментация по MTU,
+   переиспользуемые буферы, сырой Socket, восстановление по `FrameId`/`PacketLost`).
+- [x] GUI-страница «UDP Video»: приём H.264 → `LowLatencyH264Decoder` → `WriteableBitmap`.
 - [x] Диагностика: crashlog.txt, необработанные исключения, статистические строки,
    приоритет процесса Normal.
    
@@ -152,8 +203,11 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
     выход `bin/Debug/net8.0-windows8.0/win-x64`.
 
 ### Известные ограничения / направление дальше
-- Broadcast-путь UDP на виртуализованных сетях медленный (~1.8 с/кадр при 1080p);
-  unicast быстрый. Возможны даунскейл/список целей для UDP.
+- UDP без надёжной доставки: потеря фрагмента/пакета отбрасывает закодированный
+  пакет, декодер ждёт следующий keyframe (GOP = 1 с, т.е. до ~1 с артефактов
+  нет — кадр просто замирает до IDR). Возможен запрос keyframe по обратному каналу.
+- UDP-пакеты разных access unit не должны перемешиваться (приёмник считает
+  порядок `FrameId` монотонным); на LAN дейтаграммы идут по порядку.
 - Стартовая задержка live-пайплайна минимальна (zero-latency декодер), но первый
   keyframe идёт после инициализации захвата/энкодера (~0.5 с).
 

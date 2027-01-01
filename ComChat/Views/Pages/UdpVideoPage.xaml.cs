@@ -1,4 +1,5 @@
 using System.Threading;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using ComChat.Services;
@@ -9,9 +10,10 @@ namespace ComChat.Views.Pages;
 
 /// <summary>
 /// UDP LAN Video: чтение видеопотока по UDP из LAN.
-/// UdpLanVideoReceiver собирает сегменты кадров (MemoryPack-заголовки) и
-/// отдаёт цельные BGR24-кадры; Newest-кадр копируется в WriteableBitmap
-/// на тике рендера WPF (коалесинг через renderPending).
+/// UdpLanVideoReceiver собирает фрагменты в закодированные H.264 пакеты
+/// (Annex-B access units); LowLatencyH264Decoder декодирует их в новейший
+/// BGR24-кадр; копия в WriteableBitmap выполняется на UI-потоке с
+/// коалесингом через renderPending - как в Video Screen.
 /// </summary>
 public partial class UdpVideoPage : INavigableView<DataViewModel> {
 
@@ -21,6 +23,7 @@ public partial class UdpVideoPage : INavigableView<DataViewModel> {
     public DataViewModel ViewModel { get; }
 
     private UdpLanVideoReceiver? receiver;
+    private LowLatencyH264Decoder? decoder;
     private WriteableBitmap? writeableBitmap;
 
     // счётчик отрисованных в GUI кадров для строки статистики
@@ -71,43 +74,77 @@ public partial class UdpVideoPage : INavigableView<DataViewModel> {
         return port;
     }
 
-    /// <summary>Запуск приёмника UDP LAN-потока на порту из поля Port.</summary>
+    /// <summary>Запуск приёмника UDP LAN-потока и H.264 декодера.</summary>
     private void StartReceiver() {
         if (receiver != null) {
             return;
         }
 
         int port = ParsePort();
+        var dec = new LowLatencyH264Decoder();
+        dec.FrameReady = OnFrameReady;
+
         var rec = new UdpLanVideoReceiver();
-        rec.FrameReceived += OnFrame;
-        rec.Start(port);
+        rec.PacketReceived += OnPacket;
+        rec.PacketLost += OnPacketLost;
+
+        decoder = dec;
         receiver = rec;
+        try {
+            rec.Start(port);
+            dec.Start();
+        }
+        catch (Exception ex) {
+            // Порт занят/недоступен: не роняем приложение, откатываем запуск.
+            CrashLog.Write("udp page: start failed: " + ex);
+            StopReceiver();
+            debug.Text = "udp: start failed: " + ex.Message;
+            return;
+        }
 
         CrashLog.Write("udp page: receiver started port=" + port);
         debug.Text = "udp: listening port " + port;
     }
 
-    /// <summary>Остановка приёмника (отписка + закрытие сокета/потока).</summary>
+    /// <summary>Остановка приёмника и декодера.</summary>
     private void StopReceiver() {
         UdpLanVideoReceiver? rec = receiver;
+        LowLatencyH264Decoder? dec = decoder;
         receiver = null;
+        decoder = null;
+
         if (rec != null) {
-            rec.FrameReceived -= OnFrame;
+            rec.PacketReceived -= OnPacket;
+            rec.PacketLost -= OnPacketLost;
             rec.Dispose();
+        }
+        if (dec != null) {
+            dec.FrameReady = null;
+            dec.Dispose();
         }
     }
 
-    /// <summary>Вызывается на потоке приёма при появлении цельного кадра.</summary>
-    private void OnFrame(UdpLanVideoFrame frame) {
+    /// <summary>Вызывается на потоке приёма: цельный закодированный H.264 пакет.</summary>
+    private void OnPacket(UdpLanVideoPacket packet) {
+        decoder?.Enqueue(packet.Data, packet.Length, packet.Keyframe, packet.CaptureTicks);
+    }
+
+    /// <summary>Вызывается на потоке приёма: фрагменты/пакет потеряны.</summary>
+    private void OnPacketLost() {
+        decoder?.NotifyLoss();
+    }
+
+    /// <summary>Вызывается на потоке декодера при появлении нового кадра.</summary>
+    private void OnFrameReady() {
         // Коалесинг: пока один рендер висит в Dispatcher, новые кадры лишь
-        // перезаписывают expectation - очередь обновлений не растёт.
+        // перезаписывают newest-буфер декодера - очередь обновлений не растёт.
         if (Interlocked.Exchange(ref renderPending, 1) != 0) {
             return;
         }
         try {
             Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() => {
                 Volatile.Write(ref renderPending, 0);
-                RenderFrame(frame);
+                RenderLatestFrame();
             }));
         }
         catch {
@@ -115,37 +152,38 @@ public partial class UdpVideoPage : INavigableView<DataViewModel> {
         }
     }
 
-    /// <summary>Копия newest-кадра BGR24 в WriteableBitmap (UI-поток).</summary>
-    private unsafe void RenderFrame(UdpLanVideoFrame frame) {
-        try {
-            int width = frame.Width;
-            int height = frame.Height;
-            if (width <= 0 || height <= 0) {
-                return;
-            }
+    /// <summary>UI-поток: копия новейшего декодированного кадра в WriteableBitmap.</summary>
+    private void RenderLatestFrame() {
+        LowLatencyH264Decoder? dec = decoder;
+        if (dec == null) {
+            return;
+        }
+        if (!dec.TryGetFrameSize(out int width, out int height)) {
+            return;
+        }
 
+        try {
             WriteableBitmap? bmp = writeableBitmap;
             if (bmp == null || bmp.PixelWidth != width || bmp.PixelHeight != height) {
-                bmp = new WriteableBitmap(width, height, 96, 96, System.Windows.Media.PixelFormats.Bgr24, null);
+                bmp = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr24, null);
                 writeableBitmap = bmp;
                 udpScreen.Source = bmp;
             }
 
             bmp.Lock();
+            bool copied;
             try {
-                int rowBytes = width * 3;
-                byte* dst = (byte*)bmp.BackBuffer;
-                int stride = bmp.BackBufferStride;
-                fixed (byte* src = frame.Bgr) {
-                    for (int y = 0; y < height; y++) {
-                        Buffer.MemoryCopy(src + (long)y * rowBytes, dst + (long)y * stride, rowBytes, rowBytes);
-                    }
+                copied = dec.CopyLatestFrame(bmp.BackBuffer, bmp.BackBufferStride);
+                if (copied) {
+                    bmp.AddDirtyRect(new System.Windows.Int32Rect(0, 0, width, height));
                 }
-                bmp.AddDirtyRect(new System.Windows.Int32Rect(0, 0, width, height));
-                Interlocked.Increment(ref renderedFrames);
             }
             finally {
                 bmp.Unlock();
+            }
+
+            if (copied) {
+                Interlocked.Increment(ref renderedFrames);
             }
         }
         catch (Exception ex) {
@@ -157,11 +195,20 @@ public partial class UdpVideoPage : INavigableView<DataViewModel> {
         try {
             int fps = (int)Interlocked.Exchange(ref renderedFrames, 0);
             UdpLanVideoReceiver? rec = receiver;
-            long received = rec?.ReceivedFrames ?? 0;
-            long lost = rec?.LostFrames ?? 0;
+            LowLatencyH264Decoder? dec = decoder;
+
+            long packets = rec?.ReceivedPackets ?? 0;
+            long lost = rec?.LostPackets ?? 0;
+            long datagrams = rec?.ReceivedDatagrams ?? 0;
+            long droppedDatagrams = rec?.DroppedDatagrams ?? 0;
+            long decoded = dec?.DecodedFrames ?? 0;
+            long decDropped = dec?.DroppedPackets ?? 0;
+            int queued = dec?.QueuedPackets ?? 0;
+            double pipelineMs = dec?.LastLatencyMs ?? 0;
+            double decodeMs = dec?.LastDecodeMs ?? 0;
             bool running = rec?.IsRunning ?? false;
 
-            debug.Text = $"udp: fps {fps}; received {received}; lost {lost}; running {running}; port {ParsePort()}";
+            debug.Text = $"udp: fps {fps}; packets {packets}; lost {lost}; dgram {datagrams}/{droppedDatagrams}; decoded {decoded}; decDropped {decDropped}; queue {queued}; pipeline {pipelineMs:F1} ms; decode {decodeMs:F1} ms; running {running}; port {ParsePort()}";
         }
         catch (Exception ex) {
             // Статистика не должна ронять приложение.

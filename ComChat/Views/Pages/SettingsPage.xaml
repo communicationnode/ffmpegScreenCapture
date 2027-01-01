@@ -39,6 +39,56 @@
       GroupName="themeSelect"
       IsChecked="{Binding ViewModel.CurrentTheme, Converter={StaticResource EnumToBooleanConverter}, ConverterParameter=Dark, Mode=OneWay}"
     />
+    <TextBlock Margin="0,24,0,0" FontSize="20" FontWeight="Medium" Text="LAN streaming (VLC)" />
+    <CheckBox
+      Margin="0,12,0,0"
+      Content="Разрешить доп. LAN-трансляцию для VLC (MPEG-TS over UDP)"
+      IsChecked="{Binding ViewModel.VlcStreamEnabled, Mode=TwoWay}"
+    />
+    <TextBlock Margin="0,12,0,0" Text="Адрес получателя (пусто = broadcast по всем LAN-интерфейсам; можно IP телефона/ПК или список через запятую)" TextWrapping="Wrap" />
+    <TextBox
+      Margin="0,4,0,0"
+      MinWidth="320"
+      Text="{Binding ViewModel.VlcTargetHost, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+    />
+    <StackPanel Margin="0,10,0,0" Orientation="Horizontal">
+      <Button
+        MinWidth="140"
+        Command="{Binding ViewModel.ScanLanCommand}"
+        Content="Сканировать LAN"
+      />
+      <TextBlock
+        Margin="12,0,0,0"
+        VerticalAlignment="Center"
+        TextWrapping="Wrap"
+        Opacity="0.8"
+        Text="{Binding ViewModel.ScanStatus}"
+      />
+    </StackPanel>
+    <ListBox
+      Margin="0,8,0,0"
+      Height="170"
+      MinWidth="520"
+      HorizontalAlignment="Left"
+      ItemsSource="{Binding ViewModel.LanDevices}"
+      SelectedItem="{Binding ViewModel.SelectedLanDevice, Mode=TwoWay}"
+      DisplayMemberPath="Display"
+      ScrollViewer.HorizontalScrollBarVisibility="Auto"
+    />
+    <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Opacity="0.7" Text="Список: IP, имя (обратный DNS), MAC, интерфейс. Клик по строке подставляет IP в поле адреса получателя. Устройства без ответа на ping видны по ARP." />
+    <TextBlock Margin="0,8,0,0" Text="Порт UDP" />
+    <TextBox
+      Margin="0,4,0,0"
+      MinWidth="120"
+      HorizontalAlignment="Left"
+      Text="{Binding ViewModel.VlcPort, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+    />
+    <TextBlock
+      Margin="0,8,0,0"
+      TextWrapping="Wrap"
+      Opacity="0.8"
+      Text="VLC (ПК): vlc udp://@:42000. VLC (Android): «Новый поток» → udp://@:42000 (без IP ПК в адресе! @:42000 = слушать все интерфейсы). Если broadcast не доходит — укажите в поле выше IP телефона (unicast). Трансляция идёт, пока открыт Video Screen; на первом запуске Windows Firewall может спросить доступ для ComChat."
+    />
     <TextBlock Margin="0,24,0,0" FontSize="20" FontWeight="Medium" Text="About ComChat" />
     <TextBlock Margin="0,12,0,0" Text="{Binding ViewModel.AppVersion, Mode=OneWay}" />
   </StackPanel>

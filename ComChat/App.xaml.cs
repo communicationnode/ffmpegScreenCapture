@@ -53,6 +53,10 @@ namespace ComChat {
                     services.AddSingleton<INavigationWindow, MainWindow>();
                     services.AddSingleton<MainWindowViewModel>();
 
+                    // Настройки LAN-трансляции (VLC, MPEG-TS over UDP).
+                    services.AddSingleton<LanStreamSettings>();
+                    services.AddSingleton<LanDeviceScanner>();
+
                     services.AddSingleton<DashboardPage>();
                     services.AddSingleton<DashboardViewModel>();
                     services.AddSingleton<DataPage>();

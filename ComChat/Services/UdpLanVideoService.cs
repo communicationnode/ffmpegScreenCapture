@@ -1,101 +1,178 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
-using MemoryPack;
 
 namespace ComChat.Services {
 
     /// <summary>
-    /// Заголовок одного UDP-сегмента видеопотока. Сериализуется MemoryPack
-    /// через source-generated сериализатор ([MemoryPackable] + генератор),
-    /// поэтому решение AOT-safe: рефлексии нет.
+    /// Протокол UDP-транспорта видеопотока (v2).
+    /// Передаётся не готовый BGR24-кадр, а закодированный H.264 access unit
+    /// (Annex-B пакет энкодера), порезанный на фрагменты по MTU.
+    /// Заголовок фрагмента фиксированный (40 байт, little-endian), пишется
+    /// вручную через BinaryPrimitives: без аллокаций и рефлексии на каждый
+    /// фрагмент.
     /// </summary>
-    [MemoryPackable]
-    public partial class UdpVideoChunkHeader {
-        /// <summary>Магия протокола "CHVM" - отсев чужого UDP-трафика.</summary>
-        public uint Magic { get; set; }
-        public byte Version { get; set; }
-        /// <summary>0 = BGR24 (плотный, без выравнивания).</summary>
-        public byte Format { get; set; }
-        /// <summary>Сквозной номер сегмента (диагностика потерь).</summary>
-        public uint Seq { get; set; }
-        /// <summary>Идентификатор кадра: все сегменты одного кадра имеют его.</summary>
-        public ulong FrameId { get; set; }
-        public ushort ChunkIndex { get; set; }
-        public ushort ChunkCount { get; set; }
-        public ushort Width { get; set; }
-        public ushort Height { get; set; }
-        /// <summary>Stopwatch-метка захвата исходного кадра (сквозная задержка).</summary>
-        public long CaptureTicks { get; set; }
+    public static class UdpVideoProtocol {
+        /// <summary>Байты "CHVM" в little-endian.</summary>
+        public const uint Magic = 0x4D564843;
+        public const byte Version = 2;
+        /// <summary>Формат payload: H.264 Annex-B access unit.</summary>
+        public const byte FormatH264 = 1;
+        public const byte FlagKeyframe = 1;
+        public const int HeaderSize = 40;
+        /// <summary>Предел размера одного закодированного пакета (защита от мусора).</summary>
+        public const uint MaxPacketBytes = 16 * 1024 * 1024;
     }
 
-    /// <summary>Собранный кадр, выданный приёмщиком.</summary>
-    public sealed class UdpLanVideoFrame {
-        public readonly byte[] Bgr;
-        public readonly int Width;
-        public readonly int Height;
-        public readonly ulong FrameId;
+    /// <summary>
+    /// Заголовок одного UDP-фрагмента.
+    /// Разметка (little-endian):
+    ///  0: u32 Magic
+    ///  4: u8  Version
+    ///  5: u8  Format
+    ///  6: u8  Flags (bit0 = keyframe)
+    ///  7: u8  Reserved
+    ///  8: u32 Seq (сквозной номер дейтаграммы)
+    /// 12: u64 FrameId (номер закодированного пакета/access unit)
+    /// 20: u16 ChunkIndex
+    /// 22: u16 ChunkCount
+    /// 24: u32 PacketBytes (полный размер закодированного пакета)
+    /// 28: u16 ChunkSize (размер полного фрагмента payload)
+    /// 30: u16 Reserved2
+    /// 32: i64 CaptureTicks (метка захвата источника, Stopwatch)
+    /// </summary>
+    public struct UdpVideoChunkHeader {
+        public uint Magic;
+        public byte Version;
+        public byte Format;
+        public byte Flags;
+        public uint Seq;
+        public ulong FrameId;
+        public ushort ChunkIndex;
+        public ushort ChunkCount;
+        public uint PacketBytes;
+        public ushort ChunkSize;
+        public long CaptureTicks;
+
+        public bool IsKeyframe => (Flags & UdpVideoProtocol.FlagKeyframe) != 0;
+
+        public void WriteTo(Span<byte> dst) {
+            BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(0), UdpVideoProtocol.Magic);
+            dst[4] = UdpVideoProtocol.Version;
+            dst[5] = UdpVideoProtocol.FormatH264;
+            dst[6] = Flags;
+            dst[7] = 0;
+            BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(8), Seq);
+            BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(12), FrameId);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(20), ChunkIndex);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(22), ChunkCount);
+            BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(24), PacketBytes);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(28), ChunkSize);
+            BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(30), 0);
+            BinaryPrimitives.WriteInt64LittleEndian(dst.Slice(32), CaptureTicks);
+        }
+
+        public static bool TryRead(ReadOnlySpan<byte> src, out UdpVideoChunkHeader header) {
+            header = default;
+            if (src.Length < UdpVideoProtocol.HeaderSize) {
+                return false;
+            }
+            if (BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(0)) != UdpVideoProtocol.Magic) {
+                return false;
+            }
+            if (src[4] != UdpVideoProtocol.Version || src[5] != UdpVideoProtocol.FormatH264) {
+                return false;
+            }
+            header.Magic = UdpVideoProtocol.Magic;
+            header.Version = src[4];
+            header.Format = src[5];
+            header.Flags = src[6];
+            header.Seq = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(8));
+            header.FrameId = BinaryPrimitives.ReadUInt64LittleEndian(src.Slice(12));
+            header.ChunkIndex = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(20));
+            header.ChunkCount = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(22));
+            header.PacketBytes = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(24));
+            header.ChunkSize = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(28));
+            header.CaptureTicks = BinaryPrimitives.ReadInt64LittleEndian(src.Slice(32));
+            return true;
+        }
+    }
+
+    /// <summary>Собранный закодированный пакет (H.264 Annex-B access unit).</summary>
+    public sealed class UdpLanVideoPacket {
+        /// <summary>Данные пакета. Буфер арендован из ArrayPool и валиден
+        /// только на время обработчика PacketReceived - подписчик обязан
+        /// скопировать данные (LowLatencyH264Decoder.Enqueue так и делает).</summary>
+        public readonly byte[] Data;
+        public readonly int Length;
+        public readonly ulong PacketId;
+        public readonly bool Keyframe;
+        /// <summary>Локальная Stopwatch-метка момента сборки пакета приёмником
+        /// (для расчёта сквозной задержки приём → рендер).</summary>
         public readonly long CaptureTicks;
 
-        public UdpLanVideoFrame(byte[] bgr, int width, int height, ulong frameId, long captureTicks) {
-            Bgr = bgr;
-            Width = width;
-            Height = height;
-            FrameId = frameId;
+        public UdpLanVideoPacket(byte[] data, int length, ulong packetId, bool keyframe, long captureTicks) {
+            Data = data;
+            Length = length;
+            PacketId = packetId;
+            Keyframe = keyframe;
             CaptureTicks = captureTicks;
         }
     }
 
     /// <summary>
     /// UDP LAN интерфейс видеопотока - передатчик.
-    /// BGR24-кадры режутся на сегменты по PayloadSize байт и рассылаются
-    /// одним UDP-сообщением (broadcast или unicast) на LAN-порт.
-    /// Кадр копируется в пул-буфер и отдаётся фоновому отправителю:
-    /// вызывающий поток (UI) никогда не блокируется. При отставании очереди
-    /// старые кадры дропаются - 전송 остаётся "живым", задержка не накапливается.
+    /// Принимает закодированные H.264 пакеты (Annex-B) от энкодера, режет их
+    /// на фрагменты по PayloadSize байт и рассылает UDP-дейтаграммами
+    /// (broadcast или unicast) на LAN-порт. Пакет копируется в пул-буфер и
+    /// отдаётся фоновому отправителю: поток захвата/энкодера не блокируется.
+    /// При переполнении очереди пакеты дропаются (keyframe замещает очередь),
+    /// в нумерации FrameId образуется разрыв - приёмник по нему узнаёт о
+    /// потере и ждёт следующий keyframe, задержка не накапливается.
     /// </summary>
     public sealed class UdpLanVideoPublisher : IDisposable {
 
         /// <summary>
-        /// Размер полезной нагрузки сегмента (в пределах MTU Ethernet).
-        /// Настраиваемо для диагностики: большие значения (jumbograms) дробятся
-        /// IP-фрагментами и уменьшают число системных вызовов sendto.
+        /// Размер полезной нагрузки фрагмента (в пределах MTU Ethernet:
+        /// 40 байт заголовка + 1400 payload = 1440 < 1472).
         /// </summary>
         public static int PayloadSize = 1400;
 
-        private const uint Magic = 0x4348564d; // "CHVM"
-        private const byte Version = 1;
-        private const byte FormatBgr24 = 0;
-        private const int MaxQueuedFrames = 8;
+        private const int MaxQueuedPackets = 8;
 
-        private readonly struct Frame {
-            public readonly byte[] Bgr;
-            public readonly int Width;
-            public readonly int Height;
-            public readonly long CaptureTicks;
-
-            public Frame(byte[] bgr, int width, int height, long captureTicks) {
-                Bgr = bgr;
-                Width = width;
-                Height = height;
-                CaptureTicks = captureTicks;
-            }
+        private struct Packet {
+            public byte[] Data;
+            public int Length;
+            public ulong FrameId;
+            public bool Keyframe;
+            public long CaptureTicks;
         }
 
         private readonly object queueLock = new();
-        private readonly System.Collections.Generic.Queue<Frame> queue = new();
-        private bool stopping;
+        private readonly Queue<Packet> queue = new();
+        private volatile bool stopping;
         private Thread? thread;
-        private UdpClient? udp;
-        private IPEndPoint endpoint;
+        private Socket? socket;
+        private IPEndPoint? endpoint;
 
         private ulong nextFrameId;
         private uint seq;
 
-        public long SentFrames => Interlocked.Read(ref SentFramesCounter);
-        public long DroppedFrames => Interlocked.Read(ref DroppedFramesCounter);
+        private long SentPacketsCounter;
+        private long DroppedPacketsCounter;
+        private long SentDatagramsCounter;
+        private long SentBytesCounter;
+
+        public long SentPackets => Interlocked.Read(ref SentPacketsCounter);
+        public long DroppedPackets => Interlocked.Read(ref DroppedPacketsCounter);
+        public long SentDatagrams => Interlocked.Read(ref SentDatagramsCounter);
+        public long SentBytes => Interlocked.Read(ref SentBytesCounter);
         public bool IsRunning => thread != null;
 
         /// <summary>
@@ -103,21 +180,22 @@ namespace ComChat.Services {
         /// (broadcast внутри подсети). port - UDP-порт приёмника.
         /// </summary>
         public void Start(string host, int port, string? localBind = null) {
-            IPAddress address;
-            if (!IPAddress.TryParse(host, out address)) {
-                address = IPAddress.Broadcast;
+            IPAddress address = IPAddress.Broadcast;
+            if (IPAddress.TryParse(host, out IPAddress? parsed) && parsed != null) {
+                address = parsed;
             }
             endpoint = new IPEndPoint(address, port);
 
-            if (localBind != null && IPAddress.TryParse(localBind, out IPAddress local)) {
-                // Привязка к локальному LAN-адресу: стабильный маршрут
-                // без опроса всех адаптеров на каждый sendto.
-                udp = new UdpClient(new IPEndPoint(local, 0));
+            Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            s.EnableBroadcast = true;
+            // Крупный буфер отправки: всплеск фрагментов keyframe не блокирует поток.
+            s.SendBufferSize = 4 * 1024 * 1024;
+            if (localBind != null && IPAddress.TryParse(localBind, out IPAddress? local) &&
+                local != null && local.AddressFamily == AddressFamily.InterNetwork) {
+                // Привязка к локальному LAN-адресу: стабильный маршрут.
+                s.Bind(new IPEndPoint(local, 0));
             }
-            else {
-                udp = new UdpClient();
-            }
-            udp.EnableBroadcast = true;
+            socket = s;
 
             thread = new Thread(SendLoop) {
                 IsBackground = true,
@@ -128,45 +206,78 @@ namespace ComChat.Services {
         }
 
         /// <summary>
-        /// Копирует кадр в пул-буфер и ставит в очередь отправки.
-        /// Буфер принадлежит отправителю (возвращается в пул после отправки).
-        /// Никогда не блокируется.
+        /// Пакет энкодера по указателю (поток захвата): копирует данные в
+        /// пул-буфер и ставит в очередь отправки. Никогда не блокируется.
         /// </summary>
-        public void Publish(byte[] bgr, int width, int height, long captureTicks) {
-            if (stopping || bgr == null || width <= 0 || height <= 0) {
+        public void Publish(IntPtr data, int length, bool keyframe, long captureTicks) {
+            if (stopping || data == IntPtr.Zero || length <= 0) {
                 return;
             }
+            int size = (int)Math.Min((uint)length, UdpVideoProtocol.MaxPacketBytes);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+            Marshal.Copy(data, buffer, 0, size);
+            PublishOwned(buffer, size, keyframe, captureTicks);
+        }
 
-            // Копия в пул-буфер: вызывающий массив не принадлежит пулу,
-            // отправитель возвращает именно арендованный буфер.
-            int total = width * height * 3;
-            byte[] buffer = ArrayPool<byte>.Shared.Rent(total);
-            Buffer.BlockCopy(bgr, 0, buffer, 0, total);
+        /// <summary>Пакет энкодера из массива (копирует в пул-буфер).</summary>
+        public void Publish(byte[] data, int length, bool keyframe, long captureTicks) {
+            if (stopping || data == null || length <= 0) {
+                return;
+            }
+            int size = Math.Min(length, data.Length);
+            size = (int)Math.Min((uint)size, UdpVideoProtocol.MaxPacketBytes);
+            if (size <= 0) {
+                return;
+            }
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+            Buffer.BlockCopy(data, 0, buffer, 0, size);
+            PublishOwned(buffer, size, keyframe, captureTicks);
+        }
 
+        private void PublishOwned(byte[] buffer, int length, bool keyframe, long captureTicks) {
             lock (queueLock) {
                 if (stopping) {
                     ArrayPool<byte>.Shared.Return(buffer);
                     return;
                 }
-                while (queue.Count >= MaxQueuedFrames) {
-                    Frame old = queue.Dequeue();
-                    ArrayPool<byte>.Shared.Return(old.Bgr);
-                    Interlocked.Increment(ref DroppedFramesCounter);
+                if (queue.Count >= MaxQueuedPackets) {
+                    if (keyframe) {
+                        // Keyframe важнее накопленного хвоста: чистим очередь.
+                        while (queue.Count > 0) {
+                            Packet old = queue.Dequeue();
+                            ArrayPool<byte>.Shared.Return(old.Data);
+                            Interlocked.Increment(ref DroppedPacketsCounter);
+                        }
+                    }
+                    else {
+                        // P-пакет без предшественников бесполезен: дропаем,
+                        // разрыв FrameId сообщит приёмнику о потере.
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        Interlocked.Increment(ref DroppedPacketsCounter);
+                        nextFrameId++;
+                        return;
+                    }
                 }
-                queue.Enqueue(new Frame(buffer, width, height, captureTicks));
+                ulong frameId = nextFrameId++;
+                queue.Enqueue(new Packet {
+                    Data = buffer,
+                    Length = length,
+                    FrameId = frameId,
+                    Keyframe = keyframe,
+                    CaptureTicks = captureTicks
+                });
                 Monitor.Pulse(queueLock);
             }
         }
 
-        // отдельное поле из-за Interlocked над struct-полем очереди
-        private long DroppedFramesCounter;
-
         private void SendLoop() {
-            byte[] headerBuf = ArrayPool<byte>.Shared.Rent(128);
+            int headerSize = UdpVideoProtocol.HeaderSize;
+            int payloadSize = Math.Clamp(PayloadSize, 1, ushort.MaxValue);
+            byte[] datagram = new byte[headerSize + payloadSize];
 
             try {
                 while (true) {
-                    Frame item;
+                    Packet item;
                     lock (queueLock) {
                         while (queue.Count == 0 && !stopping) {
                             Monitor.Wait(queueLock);
@@ -178,77 +289,63 @@ namespace ComChat.Services {
                     }
 
                     try {
-                        SendFrame(item, headerBuf);
+                        SendPacket(item, datagram, headerSize, payloadSize);
                     }
                     catch (Exception ex) {
                         CrashLog.Write("udp publisher: " + ex);
                     }
                     finally {
-                        ArrayPool<byte>.Shared.Return(item.Bgr);
+                        ArrayPool<byte>.Shared.Return(item.Data);
                     }
                 }
             }
             catch (Exception ex) {
                 CrashLog.Write("udp publisher loop: " + ex);
             }
-            finally {
-                ArrayPool<byte>.Shared.Return(headerBuf);
-            }
         }
 
-        private void SendFrame(Frame item, byte[] headerBuf) {
-            UdpClient client = udp;
-            IPEndPoint ep = endpoint;
-            if (client == null) {
+        private void SendPacket(Packet item, byte[] datagram, int headerSize, int payloadSize) {
+            Socket? s = socket;
+            IPEndPoint? ep = endpoint;
+            if (s == null || ep == null || item.Length <= 0) {
                 return;
             }
 
-            int payloadSize = PayloadSize;
-            int total = item.Width * item.Height * 3;
-            byte[] datagram = ArrayPool<byte>.Shared.Rent(payloadSize + 128);
-            try {
-                int chunkCount = (total + payloadSize - 1) / payloadSize;
-                if (chunkCount == 0) {
-                    return;
-                }
-
-                ulong frameId = nextFrameId++;
-
-                for (int c = 0; c < chunkCount; c++) {
-                    UdpVideoChunkHeader header = new UdpVideoChunkHeader {
-                        Magic = Magic,
-                        Version = Version,
-                        Format = FormatBgr24,
-                        Seq = ++seq,
-                        FrameId = frameId,
-                        ChunkIndex = (ushort)c,
-                        ChunkCount = (ushort)chunkCount,
-                        Width = (ushort)item.Width,
-                        Height = (ushort)item.Height,
-                        CaptureTicks = item.CaptureTicks
-                    };
-
-                    byte[] headerBytes = MemoryPackSerializer.Serialize(header);
-                    int headerLen = headerBytes.Length;
-                    int payloadLen = Math.Min(payloadSize, total - c * payloadSize);
-
-                    // Разметка: [2 байта длины заголовка][MemoryPack-заголовок][payload]
-                    datagram[0] = (byte)(headerLen & 0xFF);
-                    datagram[1] = (byte)((headerLen >> 8) & 0xFF);
-                    Buffer.BlockCopy(headerBytes, 0, datagram, 2, headerLen);
-                    Buffer.BlockCopy(item.Bgr, c * payloadSize, datagram, 2 + headerLen, payloadLen);
-
-                    client.Send(datagram, 2 + headerLen + payloadLen, ep);
-                }
-
-                Interlocked.Increment(ref SentFramesCounter);
+            int chunkCount = (item.Length + payloadSize - 1) / payloadSize;
+            if (chunkCount <= 0 || chunkCount > ushort.MaxValue) {
+                CrashLog.Write("udp publisher: packet too big len=" + item.Length);
+                Interlocked.Increment(ref DroppedPacketsCounter);
+                return;
             }
-            finally {
-                ArrayPool<byte>.Shared.Return(datagram);
+
+            UdpVideoChunkHeader header = new UdpVideoChunkHeader {
+                Magic = UdpVideoProtocol.Magic,
+                Version = UdpVideoProtocol.Version,
+                Format = UdpVideoProtocol.FormatH264,
+                Flags = item.Keyframe ? UdpVideoProtocol.FlagKeyframe : (byte)0,
+                FrameId = item.FrameId,
+                ChunkCount = (ushort)chunkCount,
+                PacketBytes = (uint)item.Length,
+                ChunkSize = (ushort)payloadSize,
+                CaptureTicks = item.CaptureTicks
+            };
+
+            for (int c = 0; c < chunkCount; c++) {
+                int offset = c * payloadSize;
+                int payloadLen = Math.Min(payloadSize, item.Length - offset);
+
+                header.Seq = ++seq;
+                header.ChunkIndex = (ushort)c;
+                header.WriteTo(datagram.AsSpan(0, headerSize));
+                Buffer.BlockCopy(item.Data, offset, datagram, headerSize, payloadLen);
+
+                s.SendTo(datagram.AsSpan(0, headerSize + payloadLen), SocketFlags.None, ep);
+                Interlocked.Increment(ref SentDatagramsCounter);
             }
+
+            Interlocked.Add(ref SentBytesCounter, item.Length);
+            Interlocked.Increment(ref SentPacketsCounter);
         }
-
-        private long SentFramesCounter;
 
         /// <summary>Останавливает отправку и закрывает сокет.</summary>
         public void Stop() {
@@ -258,8 +355,8 @@ namespace ComChat.Services {
                 }
                 stopping = true;
                 while (queue.Count > 0) {
-                    Frame old = queue.Dequeue();
-                    ArrayPool<byte>.Shared.Return(old.Bgr);
+                    Packet old = queue.Dequeue();
+                    ArrayPool<byte>.Shared.Return(old.Data);
                 }
                 Monitor.PulseAll(queueLock);
             }
@@ -272,9 +369,9 @@ namespace ComChat.Services {
                 }
             }
 
-            UdpClient? client = udp;
-            udp = null;
-            client?.Dispose();
+            Socket? s = socket;
+            socket = null;
+            s?.Dispose();
         }
 
         public void Dispose() {
@@ -284,41 +381,57 @@ namespace ComChat.Services {
 
     /// <summary>
     /// UDP LAN интерфейс видеопотока - приёмщик.
-    /// Слушает порт, собирает сегменты кадров и отдаёт цельные BGR24-кадры
-    /// событием. Неполные/потерянные кадры отбрасываются: публикуется только
-    /// целиком принятый кадр, задержка не накапливается.
+    /// Слушает порт, собирает фрагменты в цельные закодированные H.264 пакеты
+    /// (Annex-B access unit). Фрагменты копируются сразу в один пул-буфер
+    /// пакета по смещению ChunkIndex * ChunkSize - без промежуточных массивов
+    /// и без финальной склейки. Готовый пакет отдаётся событием PacketReceived
+    /// (декодеру); при потере фрагмента/пакета поднимается PacketLost, чтобы
+    /// декодер сбросился до следующего keyframe.
     /// </summary>
     public sealed class UdpLanVideoReceiver : IDisposable {
 
-        private const int MaxIncompleteFrames = 16;
+        private const int MaxIncompleteFrames = 8;
 
         private sealed class Assembly {
-            public byte[][] Chunks;
+            public byte[]? Data;
+            public byte[]? Seen;
             public ushort Count;
             public ushort Received;
-            public ushort Width;
-            public ushort Height;
-            public long CaptureTicks;
+            public bool Keyframe;
         }
 
-        private readonly object lockObj = new();
-        private readonly System.Collections.Generic.Dictionary<ulong, Assembly> incomplete = new();
-        private UdpClient? udp;
+        private readonly object stateLock = new();
+        private readonly Dictionary<ulong, Assembly> incomplete = new();
+        private Socket? socket;
         private Thread? thread;
         private volatile bool stopping;
 
-        /// <summary>Цельный кадр принят (вызывается на потоке приёма).</summary>
-        public event Action<UdpLanVideoFrame>? FrameReceived;
+        // Состояние нумерации - трогает только поток приёма.
+        private bool haveSeenFrame;
+        private bool haveCompleted;
+        private ulong lastSeenFrameId;
+        private ulong lastCompletedFrameId;
 
-        public long ReceivedFrames => Interlocked.Read(ref ReceivedFramesCounter);
-        public long LostFrames => Interlocked.Read(ref LostFramesCounter);
+        /// <summary>Цельный закодированный пакет собран (вызывается на потоке приёма).</summary>
+        public event Action<UdpLanVideoPacket>? PacketReceived;
+
+        /// <summary>Пакет потерян (не хватило фрагментов или разрыв FrameId).</summary>
+        public event Action? PacketLost;
+
+        public long ReceivedPackets => Interlocked.Read(ref ReceivedPacketsCounter);
+        public long LostPackets => Interlocked.Read(ref LostPacketsCounter);
+        public long ReceivedDatagrams => Interlocked.Read(ref ReceivedDatagramsCounter);
+        public long DroppedDatagrams => Interlocked.Read(ref DroppedDatagramsCounter);
         public bool IsRunning => thread != null;
 
         public void Start(int port) {
-            udp = new UdpClient(port);
-            // Крупный приёмный буфер: кадр 1080p - тысячи сегментов всплеском,
-            // маленький буфер сокета терял бы их (неполные кадры).
-            udp.Client.ReceiveBufferSize = 8 * 1024 * 1024;
+            Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            // Крупный приёмный буфер: всплеск фрагментов keyframe идёт одним
+            // пакетом дейтаграмм, маленький буфер терял бы хвост.
+            s.ReceiveBufferSize = 8 * 1024 * 1024;
+            s.Bind(new IPEndPoint(IPAddress.Any, port));
+            socket = s;
+
             thread = new Thread(ReceiveLoop) {
                 IsBackground = true,
                 Priority = ThreadPriority.AboveNormal,
@@ -328,143 +441,216 @@ namespace ComChat.Services {
         }
 
         private void ReceiveLoop() {
-            IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+            // Максимальная дейтаграмма: 40 байт заголовка + payload (<= 65535).
+            // Реальный размер ~1440, но принимаем с запасом до 64 КБ.
+            byte[] buffer = new byte[UdpVideoProtocol.HeaderSize + 65535];
+            EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
 
             try {
                 while (!stopping) {
-                    UdpClient client = udp;
-                    if (client == null) {
+                    Socket? s = socket;
+                    if (s == null) {
                         break;
                     }
 
-                    byte[] buffer;
+                    int len;
                     try {
-                        buffer = client.Receive(ref remote);
+                        len = s.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref remote);
                     }
                     catch (SocketException) {
-                        break; // сокет закрыт при остановке
+                        if (stopping) {
+                            break;
+                        }
+                        continue;
+                    }
+                    catch (ObjectDisposedException) {
+                        break;
                     }
 
-                    if (buffer.Length < 2) {
+                    if (len < UdpVideoProtocol.HeaderSize) {
+                        Interlocked.Increment(ref DroppedDatagramsCounter);
                         continue;
                     }
 
-                    // [2 байта: длина MemoryPack-заголовка][заголовок][payload]
-                    int headerLen = buffer[0] | (buffer[1] << 8);
-                    if (headerLen <= 0 || buffer.Length < 2 + headerLen) {
+                    if (!UdpVideoChunkHeader.TryRead(buffer.AsSpan(0, len), out UdpVideoChunkHeader header)) {
+                        Interlocked.Increment(ref DroppedDatagramsCounter);
                         continue;
                     }
 
-                    UdpVideoChunkHeader header;
-                    try {
-                        header = MemoryPackSerializer.Deserialize<UdpVideoChunkHeader>(
-                            new ReadOnlySpan<byte>(buffer, 2, headerLen));
-                    }
-                    catch (Exception ex) {
-                        CrashLog.Write("udp receiver header: " + ex);
-                        continue;
-                    }
-
-                    if (header.Magic != 0x4348564d) {
-                        continue;
-                    }
-
-                    int payloadLen = buffer.Length - 2 - headerLen;
-                    if (payloadLen <= 0) {
-                        continue;
-                    }
-
-                    HandleChunk(header, buffer, 2 + headerLen, payloadLen);
+                    Interlocked.Increment(ref ReceivedDatagramsCounter);
+                    HandleDatagram(header, buffer, len);
                 }
             }
             catch (Exception ex) {
                 CrashLog.Write("udp receiver loop: " + ex);
             }
             finally {
-                UdpClient? client = udp;
-                udp = null;
-                client?.Dispose();
+                ClearIncomplete();
+                Socket? s = socket;
+                socket = null;
+                s?.Dispose();
             }
         }
 
-        private void HandleChunk(UdpVideoChunkHeader header, byte[] buffer, int payloadOffset, int payloadLen) {
-            Assembly assembly;
-            bool complete = false;
+        private void HandleDatagram(in UdpVideoChunkHeader header, byte[] buffer, int datagramLength) {
+            int payloadLen = datagramLength - UdpVideoProtocol.HeaderSize;
 
-            lock (lockObj) {
-                if (!incomplete.TryGetValue(header.FrameId, out Assembly? existing)) {
-                    if (incomplete.Count >= MaxIncompleteFrames) {
-                        // Отстали/теряем: выкидываем самый старый недобранный кадр.
-                        ulong oldest = ulong.MaxValue;
-                        foreach (ulong key in incomplete.Keys) {
-                            if (key < oldest) {
-                                oldest = key;
-                            }
-                        }
-                        incomplete.Remove(oldest);
-                        Interlocked.Increment(ref LostFramesCounter);
-                    }
-                    existing = new Assembly {
-                        Chunks = new byte[header.ChunkCount][]
-                    };
-                    existing.Width = header.Width;
-                    existing.Height = header.Height;
-                    existing.Count = header.ChunkCount;
-                    existing.CaptureTicks = header.CaptureTicks;
-                    incomplete[header.FrameId] = existing;
-                }
-                assembly = existing;
-
-                if (header.ChunkIndex < assembly.Chunks.Length && assembly.Chunks[header.ChunkIndex] == null) {
-                    byte[] chunk = new byte[payloadLen];
-                    Buffer.BlockCopy(buffer, payloadOffset, chunk, 0, payloadLen);
-                    assembly.Chunks[header.ChunkIndex] = chunk;
-                    assembly.Received++;
-                }
-
-                if (assembly.Received >= assembly.Count) {
-                    incomplete.Remove(header.FrameId);
-                    complete = true;
-                }
+            // Геометрия фрагментации должна быть согласована.
+            if (header.PacketBytes == 0 || header.PacketBytes > UdpVideoProtocol.MaxPacketBytes ||
+                header.ChunkSize == 0 || header.ChunkCount == 0 || header.ChunkIndex >= header.ChunkCount) {
+                Interlocked.Increment(ref DroppedDatagramsCounter);
+                return;
             }
-
-            if (!complete) {
+            long expectedChunks = ((long)header.PacketBytes + header.ChunkSize - 1) / header.ChunkSize;
+            if (expectedChunks != header.ChunkCount) {
+                Interlocked.Increment(ref DroppedDatagramsCounter);
+                return;
+            }
+            long offsetL = (long)header.ChunkIndex * header.ChunkSize;
+            if (offsetL < 0 || offsetL >= header.PacketBytes) {
+                Interlocked.Increment(ref DroppedDatagramsCounter);
+                return;
+            }
+            int expectedLen = (int)Math.Min(header.ChunkSize, header.PacketBytes - offsetL);
+            if (payloadLen != expectedLen) {
+                Interlocked.Increment(ref DroppedDatagramsCounter);
                 return;
             }
 
-            int total = assembly.Width * assembly.Height * 3;
-            byte[] frame = new byte[total];
-            int filled = 0;
-            for (int i = 0; i < assembly.Chunks.Length; i++) {
-                byte[] chunk = assembly.Chunks[i];
-                if (chunk == null) {
-                    continue;
-                }
-                Buffer.BlockCopy(chunk, 0, frame, filled, chunk.Length);
-                filled += chunk.Length;
+            ulong frameId = header.FrameId;
+            if (haveCompleted && frameId <= lastCompletedFrameId) {
+                return; // запоздавший/дублирующий фрагмент уже собранного пакета
             }
 
-            Interlocked.Increment(ref ReceivedFramesCounter);
-            UdpLanVideoFrame frameObj = new UdpLanVideoFrame(frame, assembly.Width, assembly.Height, header.FrameId, assembly.CaptureTicks);
+            // Разрыв нумерации = пакет(ы) не дошли целиком.
+            if (haveSeenFrame && frameId > lastSeenFrameId) {
+                ulong gap = frameId - lastSeenFrameId - 1;
+                if (gap > 0) {
+                    Interlocked.Add(ref LostPacketsCounter, (long)Math.Min(gap, int.MaxValue));
+                    RaisePacketLost();
+                }
+            }
+            if (!haveSeenFrame || frameId > lastSeenFrameId) {
+                lastSeenFrameId = frameId;
+                haveSeenFrame = true;
+            }
 
+            // Более старые недобранные пакеты уже не завершатся (фрагменты
+            // идут по порядку): дропаем и сообщаем декодеру о потере.
+            if (incomplete.Count > 0) {
+                List<ulong>? stale = null;
+                foreach (ulong key in incomplete.Keys) {
+                    if (key < frameId) {
+                        (stale ??= new List<ulong>()).Add(key);
+                    }
+                }
+                if (stale != null) {
+                    foreach (ulong key in stale) {
+                        Assembly a = incomplete[key];
+                        incomplete.Remove(key);
+                        ArrayPool<byte>.Shared.Return(a.Data!);
+                        a.Data = null;
+                        Interlocked.Increment(ref LostPacketsCounter);
+                    }
+                    RaisePacketLost();
+                }
+            }
+
+            if (!incomplete.TryGetValue(frameId, out Assembly? assembly)) {
+                if (incomplete.Count >= MaxIncompleteFrames) {
+                    // Отстали/переупорядочивание: выкидываем самый старый недобранный.
+                    ulong oldest = ulong.MaxValue;
+                    foreach (ulong key in incomplete.Keys) {
+                        if (key < oldest) {
+                            oldest = key;
+                        }
+                    }
+                    if (incomplete.Remove(oldest, out Assembly? dropped)) {
+                        ArrayPool<byte>.Shared.Return(dropped.Data!);
+                        dropped.Data = null;
+                        Interlocked.Increment(ref LostPacketsCounter);
+                        RaisePacketLost();
+                    }
+                }
+                assembly = new Assembly {
+                    Data = ArrayPool<byte>.Shared.Rent((int)header.PacketBytes),
+                    Seen = new byte[(header.ChunkCount + 7) >> 3],
+                    Count = header.ChunkCount,
+                    Keyframe = header.IsKeyframe
+                };
+                incomplete[frameId] = assembly;
+            }
+
+            // Дубли фрагмента не считаем повторно (битовая карта принятых).
+            int seenByte = header.ChunkIndex >> 3;
+            byte seenMask = (byte)(1 << (header.ChunkIndex & 7));
+            byte[] seen = assembly.Seen!;
+            if ((seen[seenByte] & seenMask) != 0) {
+                return;
+            }
+            seen[seenByte] |= seenMask;
+
+            Buffer.BlockCopy(buffer, UdpVideoProtocol.HeaderSize, assembly.Data!, (int)offsetL, payloadLen);
+            assembly.Received++;
+            if (assembly.Received < assembly.Count) {
+                return;
+            }
+
+            // Пакет собран целиком.
+            incomplete.Remove(frameId);
+            lastCompletedFrameId = frameId;
+            haveCompleted = true;
+
+            byte[] data = assembly.Data!;
+            assembly.Data = null;
+            assembly.Seen = null;
+
+            long arrivalTicks = Stopwatch.GetTimestamp();
+            UdpLanVideoPacket packet = new UdpLanVideoPacket(
+                data, (int)header.PacketBytes, frameId, assembly.Keyframe, arrivalTicks);
+
+            Interlocked.Increment(ref ReceivedPacketsCounter);
             try {
-                FrameReceived?.Invoke(frameObj);
+                PacketReceived?.Invoke(packet);
             }
             catch (Exception ex) {
-                CrashLog.Write("udp receiver frame: " + ex);
+                CrashLog.Write("udp receiver packet: " + ex);
+            }
+            finally {
+                ArrayPool<byte>.Shared.Return(data);
             }
         }
 
-        private long ReceivedFramesCounter;
-        private long LostFramesCounter;
+        private void ClearIncomplete() {
+            foreach (Assembly a in incomplete.Values) {
+                if (a.Data != null) {
+                    ArrayPool<byte>.Shared.Return(a.Data);
+                    a.Data = null;
+                }
+            }
+            incomplete.Clear();
+        }
+
+        private void RaisePacketLost() {
+            try {
+                PacketLost?.Invoke();
+            }
+            catch (Exception ex) {
+                CrashLog.Write("udp receiver lost: " + ex);
+            }
+        }
+
+        private long ReceivedPacketsCounter;
+        private long LostPacketsCounter;
+        private long ReceivedDatagramsCounter;
+        private long DroppedDatagramsCounter;
 
         public void Stop() {
-            lock (lockObj) {
+            lock (stateLock) {
                 if (stopping) {
                     return;
                 }
                 stopping = true;
-                incomplete.Clear();
             }
 
             Thread? t = thread;
@@ -475,9 +661,9 @@ namespace ComChat.Services {
                 }
             }
 
-            UdpClient? client = udp;
-            udp = null;
-            client?.Dispose();
+            Socket? s = socket;
+            socket = null;
+            s?.Dispose();
         }
 
         public void Dispose() {

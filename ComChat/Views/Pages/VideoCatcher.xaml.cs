@@ -1,6 +1,4 @@
-﻿using System.Buffers;
-using System.Diagnostics;
-using System.Threading;
+﻿using System.Threading;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -26,8 +24,14 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     private FFMPEGProcessService? ffmpegService;
     private LowLatencyH264Decoder? decoder;
 
-    // UDP LAN раздача отрисованного потока (broadcast на LAN-порт).
+    // UDP LAN раздача закодированного потока (свой протокол, страница UDP Video).
     private UdpLanVideoPublisher? udpPublisher;
+
+    // Доп. LAN-трансляция MPEG-TS/UDP для VLC (разрешение из настроек).
+    private readonly LanStreamSettings lanSettings;
+    private LanMpegTsPublisher? vlcPublisher;
+    private int streamWidth;
+    private int streamHeight;
 
     private WriteableBitmap? writeableBitmap;
 
@@ -56,10 +60,12 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     // --------------------------------------------------------------
     // Constructor
     // --------------------------------------------------------------
-    public VideoCatcher(DataViewModel viewModel) {
+    public VideoCatcher(DataViewModel viewModel, LanStreamSettings lanSettings) {
         ViewModel = viewModel;
+        this.lanSettings = lanSettings;
         DataContext = this;
         InitializeComponent();
+        lanSettings.Changed += OnLanSettingsChanged;
         Start();
     }
 
@@ -91,11 +97,26 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
 
         var service = new FFMPEGProcessService(FFmpegMode.H264, preset.Width, preset.Height);
         service.SelectResolution(preset.Width, preset.Height, preset.Crf);
+        streamWidth = preset.Width;
+        streamHeight = preset.Height;
 
         var dec = new LowLatencyH264Decoder();
 
-        // Пакеты энкодера (Annex-B) напрямую в декодер, минуя муксер/FFME.
-        service.OnH264Packet = dec.Enqueue;
+        // UDP LAN раздача: закодированные H.264 пакеты (Annex-B) уходят в LAN
+        // фрагментами по MTU сразу после энкодера, без ожидания рендера в GUI.
+        var udp = new UdpLanVideoPublisher();
+        udp.Start(UdpBroadcastAddress, UdpVideoPort);
+
+        // Доп. LAN-трансляция для VLC (MPEG-TS/UDP), если разрешена в настройках.
+        StartVlcPublisher();
+
+        // Пакеты энкодера (Annex-B) напрямую в локальный декодер (минуя
+        // муксер/FFME), в UDP-отправитель своего протокола и в MPEG-TS для VLC.
+        service.OnH264Packet = (data, length, keyframe, captureTicks) => {
+            dec.Enqueue(data, length, keyframe, captureTicks);
+            udp.Publish(data, length, keyframe, captureTicks);
+            vlcPublisher?.Publish(data, length, keyframe, captureTicks);
+        };
 
         // Событийный рендер: как только декодер опубликовал новейший кадр,
         // сразу ставим копирование в WriteableBitmap на UI-поток (Render priority).
@@ -105,10 +126,6 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
 
         ffmpegService = service;
         decoder = dec;
-
-        // UDP LAN раздача: каждый отрисованный кадр уходит сегментами в LAN.
-        var udp = new UdpLanVideoPublisher();
-        udp.Start(UdpBroadcastAddress, UdpVideoPort);
         udpPublisher = udp;
 
         dec.Start();
@@ -118,6 +135,49 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     // Адрес и порт LAN-раздачи видеопотока (broadcast внутри подсети).
     private const string UdpBroadcastAddress = "255.255.255.255";
     private const int UdpVideoPort = 41999;
+
+    /// <summary>Запуск доп. MPEG-TS/UDP трансляции для VLC, если разрешена в настройках.</summary>
+    private void StartVlcPublisher() {
+        if (vlcPublisher != null || !lanSettings.VlcStreamEnabled) {
+            return;
+        }
+        LanMpegTsPublisher? pub = null;
+        try {
+            List<System.Net.IPEndPoint> endpoints = lanSettings.ResolveVlcEndpoints();
+            if (endpoints.Count == 0) {
+                return;
+            }
+            pub = new LanMpegTsPublisher();
+            pub.Start(endpoints, streamWidth, streamHeight, FFMPEGProcessService.H264CaptureFps);
+            vlcPublisher = pub;
+            CrashLog.Write($"vlc ts: started [{string.Join(", ", endpoints)}] {streamWidth}x{streamHeight}");
+        }
+        catch (Exception ex) {
+            pub?.Dispose();
+            CrashLog.Write("vlc ts start: " + ex);
+            debug.Text = "vlc ts start error: " + ex.Message;
+        }
+    }
+
+    private void StopVlcPublisher() {
+        LanMpegTsPublisher? pub = vlcPublisher;
+        vlcPublisher = null;
+        pub?.Dispose();
+    }
+
+    /// <summary>Настройка LAN-трансляции переключена в Settings.</summary>
+    private void OnLanSettingsChanged() {
+        try {
+            // Полная пересборка: могли смениться адрес/порт назначения.
+            StopVlcPublisher();
+            if (lanSettings.VlcStreamEnabled) {
+                StartVlcPublisher();
+            }
+        }
+        catch (Exception ex) {
+            CrashLog.Write("lan settings changed: " + ex);
+        }
+    }
 
     /// <summary>Вызывается на потоке декодера при появлении нового кадра.</summary>
     private void OnFrameReady() {
@@ -151,6 +211,7 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
         if (udp != null) {
             udp.Dispose();              // дожидаемся отправителя, закрываем сокет
         }
+        StopVlcPublisher();             // MPEG-TS для VLC
         if (dec != null) {
             dec.FrameReady = null;
             dec.Dispose();              // дожидаемся потока декодера, освобождаем нативное
@@ -189,8 +250,6 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
                 copied = dec.CopyLatestFrame(bmp.BackBuffer, bmp.BackBufferStride);
                 if (copied) {
                     bmp.AddDirtyRect(new Int32Rect(0, 0, width, height));
-                    // Тот же newest-кадр уходит в UDP LAN-раздачу (копия в пул-буфер).
-                    PublishFrameToUdp(bmp, width, height);
                 }
             }
             finally {
@@ -204,29 +263,6 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
         catch (Exception ex) {
             CrashLog.Write("render: " + ex);
         }
-    }
-
-    /// <summary>
-    /// Копия newest-кадра из backbuffer WriteableBitmap в пул-буфер и в очередь
-    /// UDP-отправителя. Вызывается из UI-потока под Lock(); буфер принадлежит
-    /// отправителю (возвращается в пул после отправки).
-    /// </summary>
-    private unsafe void PublishFrameToUdp(WriteableBitmap bmp, int width, int height) {
-        UdpLanVideoPublisher? udp = udpPublisher;
-        if (udp == null) {
-            return;
-        }
-
-        int rowBytes = width * 3;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(rowBytes * height);
-        byte* src = (byte*)bmp.BackBuffer;
-        int stride = bmp.BackBufferStride;
-        fixed (byte* dst = buffer) {
-            for (int y = 0; y < height; y++) {
-                Buffer.MemoryCopy(src + (long)y * stride, dst + (long)y * rowBytes, rowBytes, rowBytes);
-            }
-        }
-        udp.Publish(buffer, width, height, Stopwatch.GetTimestamp());
     }
 
     private void UpdateStats() {
@@ -256,10 +292,13 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
             long avgGap = service?.AvgCaptureGapMs ?? 0;
 
             UdpLanVideoPublisher? udp = udpPublisher;
-            long udpSent = udp?.SentFrames ?? 0;
-            long udpDropped = udp?.DroppedFrames ?? 0;
+            long udpSent = udp?.SentPackets ?? 0;
+            long udpDropped = udp?.DroppedPackets ?? 0;
 
-            debug.Text = $"fps: {fps}; encFps: {encDelta}; frame: {frameKb:F1} kb; bitrate: {bitrateMbps:F2} Mbps; capture: avg {avgGap}ms / max {maxGap}ms; pipeline: {pipelineMs:F1} ms; decode: {decodeMs:F1} ms; queue: {queued}; dropped: {dropped}; udp: sent {udpSent} dropped {udpDropped}; encoder: {encoder}; quality: {preset.Label} ({preset.Width}x{preset.Height})";
+            LanMpegTsPublisher? vlc = vlcPublisher;
+            string vlcState = vlc == null ? "off" : $"on {vlc.Packets} pkts {vlc.Datagrams} dgram err {vlc.Errors}";
+
+            debug.Text = $"fps: {fps}; encFps: {encDelta}; frame: {frameKb:F1} kb; bitrate: {bitrateMbps:F2} Mbps; capture: avg {avgGap}ms / max {maxGap}ms; pipeline: {pipelineMs:F1} ms; decode: {decodeMs:F1} ms; queue: {queued}; dropped: {dropped}; udp: sent {udpSent} pkts dropped {udpDropped}; vlc: {vlcState}; encoder: {encoder}; quality: {preset.Label} ({preset.Width}x{preset.Height})";
         }
         catch (Exception ex) {
             // Статистика не должна ронять приложение (гонка с рестартом пайплайна).

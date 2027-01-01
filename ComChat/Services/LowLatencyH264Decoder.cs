@@ -109,7 +109,44 @@ internal sealed unsafe class LowLatencyH264Decoder : IDisposable {
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
         Marshal.Copy(data, buffer, 0, length);
+        EnqueueOwned(buffer, length, keyframe, captureTicks);
+    }
 
+    /// <summary>
+    /// Producer (сетевой приёмник): один закодированный Annex-B пакет из
+    /// массива. Копирует данные в пул-буфер и сразу возвращает управление.
+    /// </summary>
+    public void Enqueue(byte[] data, int length, bool keyframe, long captureTicks) {
+        if (data == null || length <= 0 || length > data.Length) {
+            return;
+        }
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+        Buffer.BlockCopy(data, 0, buffer, 0, length);
+        EnqueueOwned(buffer, length, keyframe, captureTicks);
+    }
+
+    /// <summary>
+    /// Потеря пакета в потоке (UDP): дальнейшие P-пакеты ссылаются на
+    /// пропущенные кадры. Сбрасываем очередь и ждём следующий keyframe,
+    /// с него декодер продолжает с чистого состояния.
+    /// </summary>
+    public void NotifyLoss() {
+        lock (queueLock) {
+            if (stopping) {
+                return;
+            }
+            waitForKeyframe = true;
+            flushNeeded = true;
+            while (queue.Count > 0) {
+                PacketDesc old = queue.Dequeue();
+                ArrayPool<byte>.Shared.Return(old.Buffer);
+                Interlocked.Increment(ref _droppedPackets);
+            }
+        }
+    }
+
+    private void EnqueueOwned(byte[] buffer, int length, bool keyframe, long captureTicks) {
         lock (queueLock) {
             if (stopping) {
                 ArrayPool<byte>.Shared.Return(buffer);
