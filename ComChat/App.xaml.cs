@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using System.Diagnostics;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows.Threading;
 using Wpf.Ui;
 using Wpf.Ui.DependencyInjection;
@@ -17,6 +18,17 @@ namespace ComChat {
     /// Interaction logic for App.xaml
     /// </summary>
     public partial class App {
+
+        public App() {
+            // Отладка падений: необработанные исключения пишутся в crashlog.txt.
+            AppDomain.CurrentDomain.UnhandledException += (obj, args) =>
+                CrashLog.Write("AppDomain: " + args.ExceptionObject);
+            TaskScheduler.UnobservedTaskException += (obj, args) => {
+                CrashLog.Write("TaskScheduler: " + args.Exception);
+                args.SetObserved();
+            };
+        }
+
         // The.NET Generic Host provides dependency injection, configuration, logging, and other services.
         // https://docs.microsoft.com/dotnet/core/extensions/generic-host
         // https://docs.microsoft.com/dotnet/core/extensions/dependency-injection
@@ -45,6 +57,7 @@ namespace ComChat {
                     services.AddSingleton<DashboardViewModel>();
                     services.AddSingleton<DataPage>();
                     services.AddSingleton<VideoCatcher>();
+                    services.AddSingleton<UdpVideoPage>();
                     services.AddSingleton<ScreenTranslation>();
                     services.AddSingleton<DataViewModel>();
                     services.AddSingleton<SettingsPage>();
@@ -68,7 +81,9 @@ namespace ComChat {
                 await _host.StartAsync();
             }
 
-            Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Idle;
+            // Видеопоток (захват/кодирование/декодирование) должен получать CPU
+            // сразу: Idle-приоритет задыхал пайплайн и destabilизировал fps.
+            Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Normal;
         }
 
         /// <summary>
@@ -85,6 +100,8 @@ namespace ComChat {
         /// </summary>
         private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e) {
             // For more info see https://docs.microsoft.com/en-us/dotnet/api/system.windows.application.dispatcherunhandledexception?view=windowsdesktop-6.0
+            CrashLog.Write("Dispatcher: " + e.Exception);
+            e.Handled = true;
         }
     }
 }

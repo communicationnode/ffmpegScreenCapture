@@ -9,6 +9,8 @@
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+		<PublishSingleFile>true</PublishSingleFile>
+		<SelfContained>true</SelfContained>
 	</PropertyGroup>
 
 	<PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
@@ -20,61 +22,20 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<Content Include="Resources\ffmpeg\avcodec-62.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\avdevice-62.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\avfilter-11.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\avformat-62.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\avutil-60.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\ffmpeg.exe">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\ffplay.exe">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\ffprobe.exe">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\swresample-6.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-		</Content>
-		<Content Include="Resources\ffmpeg\swscale-9.dll">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
+		<Content Include="Resources\ffmpeg44\*.dll" Link="%(Filename)%(Extension)">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 		</Content>
 		<Content Include="wpfui-icon.ico" />
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="FFME.Windows" Version="4.4.350" />
+		<PackageReference Include="FFmpeg.AutoGen" Version="4.4.0" />
+		<PackageReference Include="MemoryPack" Version="1.9.2" />
 		<PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
 		<PackageReference Include="WPF-UI" Version="4.2.0" />
 		<PackageReference Include="WPF-UI.DependencyInjection" Version="4.2.0" />
 		<PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.1" />
 		<PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0 " />
-	</ItemGroup>
-
-	<ItemGroup>
-		<None Remove="Assets\wpfui-icon-256.png" />
-		<None Remove="Assets\wpfui-icon-1024.png" />
-		<None Remove="Resources\ffmpeg\avcodec-62.dll" />
-		<None Remove="Resources\ffmpeg\avdevice-62.dll" />
-		<None Remove="Resources\ffmpeg\avfilter-11.dll" />
-		<None Remove="Resources\ffmpeg\avformat-62.dll" />
-		<None Remove="Resources\ffmpeg\avutil-60.dll" />
-		<None Remove="Resources\ffmpeg\ffmpeg.exe" />
-		<None Remove="Resources\ffmpeg\ffplay.exe" />
-		<None Remove="Resources\ffmpeg\ffprobe.exe" />
-		<None Remove="Resources\ffmpeg\swresample-6.dll" />
-		<None Remove="Resources\ffmpeg\swscale-9.dll" />
 	</ItemGroup>
 
 	<ItemGroup>

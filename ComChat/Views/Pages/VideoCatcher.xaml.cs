@@ -1,41 +1,56 @@
-﻿using System.Timers;
+﻿using System.Buffers;
+using System.Diagnostics;
+using System.Threading;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using ComChat.Services;
 using ComChat.ViewModels.Pages;
 using Wpf.Ui.Abstractions.Controls;
-using System.Windows.Media.Imaging;
-using SixLabors.ImageSharp.Advanced;
-using System.Runtime.CompilerServices;
-using SixLabors.ImageSharp.PixelFormats;
-using ComChat.Resources;
 
 namespace ComChat.Views.Pages;
-public partial class VideoCatcher : INavigableView<DataViewModel> {
 
+/// <summary>
+/// Video Screen: zero-latency H.264 пайплайн.
+/// Захват (gdigrab) -> H.264 энкодер -> Annex-B пакеты -> LowLatencyH264Decoder
+/// (без демуксера/часов/буфера воспроизведения) -> новейший кадр в double-buffer
+/// -> WriteableBitmap на каждом тике рендера WPF. FFME не используется.
+/// </summary>
+public partial class VideoCatcher : INavigableView<DataViewModel> {
 
     // --------------------------------------------------------------
     // Variables
     // --------------------------------------------------------------
     public DataViewModel ViewModel { get; }
 
-    private WriteableBitmap writeableBitmap;
-    private System.Timers.Timer frameUpdateTimer = new System.Timers.Timer(12);
+    private FFMPEGProcessService? ffmpegService;
+    private LowLatencyH264Decoder? decoder;
 
-    private readonly Queue<byte[]> receivedBuffers = new Queue<byte[]>();
+    // UDP LAN раздача отрисованного потока (broadcast на LAN-порт).
+    private UdpLanVideoPublisher? udpPublisher;
 
-    private FFMPEGProcessService ffmpegService { get; set; }
-    private DateTime lastFrameDateTime = DateTime.Now;
+    private WriteableBitmap? writeableBitmap;
 
-    private byte[] frameBuffer;
-    private byte[] frameReady;
-    private float webrate = 0;
-    private float webratePerSeconds = 0;
-    private int bytesAwaitToEnd = 0;
-    private int totalBytes = 0;
-    private int offset = 0;
-    private int fps = 0;
-    private int fpsPerSeconds = 0;
-    private int dispatcherEvents = 0;
-    private bool frameFullRendered = true;
+    // счётчик отрисованных в GUI кадров для строки статистики
+    private long renderedFrames;
+
+    // база для расчёта битрейта (байты на предыдущем отсчёте)
+    private long lastTotalBytes;
+
+    // база для расчёта частоты кадров продюсера (кадры на предыдущем отсчёте)
+    private long lastEncodedFrames;
+
+    // Текущее качество видеовывода: активная кнопка меню "Качество" - индекс
+    // пресета разрешения (FFMPEGProcessService.QualityPresets).
+    // Пункты идут от лучшего к худшему: 1080p ... 144p.
+    private System.Windows.Controls.Button? activeQualityButton;
+    private int currentQuality = 0;
+
+    // Защита от параллельных рестартов: клик во время рестарта игнорируется.
+    private bool _restarting;
+
+    // Копирование кадра в bitmap уже поставлено в очередь Dispatcher (коалесинг).
+    private int renderPending;
 
 
     // --------------------------------------------------------------
@@ -55,139 +70,250 @@ public partial class VideoCatcher : INavigableView<DataViewModel> {
     private void Start() {
         BindQualityButtons();
 
-        ffmpegService = new FFMPEGProcessService(FFmpegMode.RawVideo, 1600, 900);
-        frameBuffer = new byte[ffmpegService.frameSize];
-        frameReady = new byte[ffmpegService.frameSize];
+        /* обновление статистики раз в секунду: строка ЗАМЕНЯЕТСЯ (не добавляется),
+           по аналогии с отладкой на странице Jpeg Screen (fps / кадр / битрейт). */
+        DispatcherTimer statsTimer = new DispatcherTimer {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        statsTimer.Tick += (obj, args) => UpdateStats();
+        statsTimer.Start();
 
-        SnapWriteableBitmapToImageElement();
-
-
-        /*ffmpeg start process*/
-        new Thread(StartFfmpegProcess) { IsBackground = true, Priority = ThreadPriority.Lowest }.Start();
-
-        /* start frame render timer*/
-        new Thread(StartFrameRenderTimer) { IsBackground = true, Priority = ThreadPriority.Lowest }.Start();
-
-        /*ffmpeg data receiver*/
-        new Thread(ReceiveFfmpegData) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
-
-        /*elapse image render*/
-        frameUpdateTimer.Elapsed += RenderImageFrame;
-
+        FFMPEGProcessService.QualityPreset initialPreset = FFMPEGProcessService.QualityPresets[currentQuality];
+        StartVideoStream(initialPreset);
     }
 
+    /// <summary>
+    /// Запуск low-latency пайплайна: сервис захвата/кодирования + декодер.
+    /// Никакого пре-буфера и ожидания пробинга - первый кадр идёт сразу.
+    /// </summary>
+    private void StartVideoStream(FFMPEGProcessService.QualityPreset preset) {
+        CrashLog.Write($"video: start pipeline {preset.Label} ({preset.Width}x{preset.Height}) crf={preset.Crf}");
 
+        var service = new FFMPEGProcessService(FFmpegMode.H264, preset.Width, preset.Height);
+        service.SelectResolution(preset.Width, preset.Height, preset.Crf);
 
-    [SkipLocalsInit]
-    private void ReceiveFfmpegData() {
-        unchecked {
-            ffmpegService.OnStreamDataReceived += (readedBytes, data) => {
+        var dec = new LowLatencyH264Decoder();
 
-                int bytesToCopy = Math.Min(readedBytes, data.Length);
-                totalBytes += readedBytes;
+        // Пакеты энкодера (Annex-B) напрямую в декодер, минуя муксер/FFME.
+        service.OnH264Packet = dec.Enqueue;
 
-                bytesAwaitToEnd = frameBuffer.Length - totalBytes;
-                int copyCount = Math.Min(bytesAwaitToEnd, data.Length);
+        // Событийный рендер: как только декодер опубликовал новейший кадр,
+        // сразу ставим копирование в WriteableBitmap на UI-поток (Render priority).
+        // Коалесинг: пока в Dispatcher висит один рендер, новые кадры лишь
+        // перезаписывают latest-frame буфер - очередь обновлений не растёт.
+        dec.FrameReady = OnFrameReady;
 
-                Buffer.BlockCopy(data.ToArray(), 0, frameBuffer, offset, copyCount);
-                offset += copyCount;
+        ffmpegService = service;
+        decoder = dec;
 
-                if (bytesAwaitToEnd == 0 || totalBytes > ffmpegService.frameSize) {
-                    Buffer.BlockCopy(frameBuffer, 0, frameReady, 0, totalBytes);
-                    totalBytes = 0;
-                    offset = 0;
-                }
+        // UDP LAN раздача: каждый отрисованный кадр уходит сегментами в LAN.
+        var udp = new UdpLanVideoPublisher();
+        udp.Start(UdpBroadcastAddress, UdpVideoPort);
+        udpPublisher = udp;
 
-            };
+        dec.Start();
+        service.StartProcess();
+    }
+
+    // Адрес и порт LAN-раздачи видеопотока (broadcast внутри подсети).
+    private const string UdpBroadcastAddress = "255.255.255.255";
+    private const int UdpVideoPort = 41999;
+
+    /// <summary>Вызывается на потоке декодера при появлении нового кадра.</summary>
+    private void OnFrameReady() {
+        if (Interlocked.Exchange(ref renderPending, 1) != 0) {
+            return;
+        }
+        try {
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() => {
+                Volatile.Write(ref renderPending, 0);
+                RenderLatestFrame();
+            }));
+        }
+        catch {
+            Volatile.Write(ref renderPending, 0);
         }
     }
 
-    private void StartFfmpegProcess() => ffmpegService.StartProcess();
+    /// <summary>Полная остановка пайплайна (порядок важен: сначала продюсер).</summary>
+    private void StopVideoStream() {
+        FFMPEGProcessService? service = ffmpegService;
+        LowLatencyH264Decoder? dec = decoder;
+        UdpLanVideoPublisher? udp = udpPublisher;
+        ffmpegService = null;
+        decoder = null;
+        udpPublisher = null;
 
-    private void StartFrameRenderTimer() => frameUpdateTimer.Start();
-
-    private void SnapWriteableBitmapToImageElement() {
-        writeableBitmap = ffmpegService.MakeWriteableMipMap();
-        imgs.Source = writeableBitmap;
+        if (service != null) {
+            service.StopProcess();      // дожидаемся потока захвата
+            service.OnH264Packet = null;
+        }
+        if (udp != null) {
+            udp.Dispose();              // дожидаемся отправителя, закрываем сокет
+        }
+        if (dec != null) {
+            dec.FrameReady = null;
+            dec.Dispose();              // дожидаемся потока декодера, освобождаем нативное
+        }
     }
 
-    private void BindQualityButtons() {
-        btn_quality_1_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(1); expander_screen_quality.IsExpanded = false; };
-        btn_quality_2_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(2); expander_screen_quality.IsExpanded = false; };
-        btn_quality_4_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(4); expander_screen_quality.IsExpanded = false; };
-        btn_quality_8_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(8); expander_screen_quality.IsExpanded = false; };
-        btn_quality_16_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(16); expander_screen_quality.IsExpanded = false; };
-        btn_quality_32_to_1.Click += (obj, args) => { ffmpegService.SelectQuality(32); expander_screen_quality.IsExpanded = false; };
+    private void RestartVideoStream(FFMPEGProcessService.QualityPreset preset) {
+        StopVideoStream();
+        StartVideoStream(preset);
     }
 
-    [SkipLocalsInit]
-    private void RenderImageFrame(object? obj, ElapsedEventArgs args) {
-        unchecked {
+    /// <summary>
+    /// UI-поток: забираем новейший декодированный кадр в WriteableBitmap.
+    /// Если нового кадра нет - ничего не делаем.
+    /// </summary>
+    private void RenderLatestFrame() {
+        LowLatencyH264Decoder? dec = decoder;
+        if (dec == null) {
+            return;
+        }
+        if (!dec.TryGetFrameSize(out int width, out int height)) {
+            return;
+        }
 
-            // second changes status
-            if ((DateTime.Now - lastFrameDateTime).Seconds > 1) {
-                lastFrameDateTime = DateTime.Now;
-                fpsPerSeconds = fps;
-                fps = 0;
-                webratePerSeconds = webrate;
-                webrate = 0;
+        try {
+            WriteableBitmap? bmp = writeableBitmap;
+            if (bmp == null || bmp.PixelWidth != width || bmp.PixelHeight != height) {
+                bmp = new WriteableBitmap(width, height, 96, 96, PixelFormats.Bgr24, null);
+                writeableBitmap = bmp;
+                videoScreen.Source = bmp;
             }
 
-            // safe checker
-            if (dispatcherEvents > 1) { dispatcherEvents--; return; }
-            if (!frameFullRendered) { return; }
-
-            // main render bool
-            frameFullRendered = false;
-
-            // jpeg create
-            ReadOnlyMemory<byte> jpeg = JpegConverter.Bgr24ToJpegWithImageSharp(out long jpegBufferLength, frameReady.ToArray(), ffmpegService.outputWidth, ffmpegService.outputHeight, 99 / ffmpegService.frameQuality).AsMemory();
-            uint jpegSize = (uint)jpegBufferLength;
-
-            // render image as frame
-            Dispatcher.BeginInvoke(() => {
-                dispatcherEvents++;
-
-                unsafe {
-                    using SixLabors.ImageSharp.Image<Rgb24> image = SixLabors.ImageSharp.Image.Load<Rgb24>(jpeg.Span.Slice(0, (int)jpegBufferLength));
-                    writeableBitmap.Lock();
-
-                    byte* destPtr = (byte*)writeableBitmap.BackBuffer.ToPointer();
-                    int stride = writeableBitmap.BackBufferStride;
-                    int width = ffmpegService.outputWidth;
-                    int height = ffmpegService.outputHeight;
-                    int rowSize = width << 3;
-
-                    for (ushort y = 0; y < height; y++) {
-                        ReadOnlySpan<Rgb24> row = image.DangerousGetPixelRowMemory(y).Span;
-                        byte* destRow = destPtr + y * stride;
-
-                        fixed (Rgb24* srcRow = row) {
-                            byte* srcPtr = (byte*)srcRow;
-
-                            for (ushort x = 0; x < width; x++) {
-
-                                ushort offset = (ushort)((x << 1) + x);
- 
-                                destRow[offset] = srcPtr[offset + 2];     // R to B
-                                destRow[offset + 1] = srcPtr[offset + 1]; // G to G
-                                destRow[offset + 2] = srcPtr[offset];     // B to R
-                            }
-                        }
-                    }
-
-                    writeableBitmap.AddDirtyRect(new Int32Rect(0, 0, width, height));
-                    writeableBitmap.Unlock();
-
+            bmp.Lock();
+            bool copied;
+            try {
+                copied = dec.CopyLatestFrame(bmp.BackBuffer, bmp.BackBufferStride);
+                if (copied) {
+                    bmp.AddDirtyRect(new Int32Rect(0, 0, width, height));
+                    // Тот же newest-кадр уходит в UDP LAN-раздачу (копия в пул-буфер).
+                    PublishFrameToUdp(bmp, width, height);
                 }
+            }
+            finally {
+                bmp.Unlock();
+            }
 
-                debug.Text = $"framebuffer: {Math.Round(frameBuffer.Length / SizeConst.MB, 2)} mb; fps: {fpsPerSeconds}; events: {dispatcherEvents}; frame: {Math.Round(jpegSize / SizeConst.MB, 2)} mb; webrate: {Math.Round(webratePerSeconds / SizeConst.MB, 2)} mb/s";
-                frameFullRendered = true;
-                fps++; 
-                webrate += jpegSize;
-
-            }, System.Windows.Threading.DispatcherPriority.Render);
+            if (copied) {
+                Interlocked.Increment(ref renderedFrames);
+            }
+        }
+        catch (Exception ex) {
+            CrashLog.Write("render: " + ex);
         }
     }
 
+    /// <summary>
+    /// Копия newest-кадра из backbuffer WriteableBitmap в пул-буфер и в очередь
+    /// UDP-отправителя. Вызывается из UI-потока под Lock(); буфер принадлежит
+    /// отправителю (возвращается в пул после отправки).
+    /// </summary>
+    private unsafe void PublishFrameToUdp(WriteableBitmap bmp, int width, int height) {
+        UdpLanVideoPublisher? udp = udpPublisher;
+        if (udp == null) {
+            return;
+        }
+
+        int rowBytes = width * 3;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(rowBytes * height);
+        byte* src = (byte*)bmp.BackBuffer;
+        int stride = bmp.BackBufferStride;
+        fixed (byte* dst = buffer) {
+            for (int y = 0; y < height; y++) {
+                Buffer.MemoryCopy(src + (long)y * stride, dst + (long)y * rowBytes, rowBytes, rowBytes);
+            }
+        }
+        udp.Publish(buffer, width, height, Stopwatch.GetTimestamp());
+    }
+
+    private void UpdateStats() {
+        try {
+            int fps = (int)Interlocked.Exchange(ref renderedFrames, 0);
+
+            FFMPEGProcessService? service = ffmpegService;
+            LowLatencyH264Decoder? dec = decoder;
+
+            long total = service?.TotalEncodedBytes ?? 0;
+            long delta = total - lastTotalBytes;
+            lastTotalBytes = total;
+            double bitrateMbps = delta * 8.0 / 1_000_000.0;
+            double frameKb = (service?.LastFrameBytes ?? 0) / 1024.0;
+
+            long encFrames = service?.EncodedFrames ?? 0;
+            long encDelta = encFrames - lastEncodedFrames;
+            lastEncodedFrames = encFrames;
+
+            FFMPEGProcessService.QualityPreset preset = FFMPEGProcessService.QualityPresets[currentQuality];
+            string encoder = service?.ActiveEncoder ?? "none";
+            long dropped = dec?.DroppedPackets ?? 0;
+            int queued = dec?.QueuedPackets ?? 0;
+            double pipelineMs = dec?.LastLatencyMs ?? 0;
+            double decodeMs = dec?.LastDecodeMs ?? 0;
+            long maxGap = service?.MaxCaptureGapMs ?? 0;
+            long avgGap = service?.AvgCaptureGapMs ?? 0;
+
+            UdpLanVideoPublisher? udp = udpPublisher;
+            long udpSent = udp?.SentFrames ?? 0;
+            long udpDropped = udp?.DroppedFrames ?? 0;
+
+            debug.Text = $"fps: {fps}; encFps: {encDelta}; frame: {frameKb:F1} kb; bitrate: {bitrateMbps:F2} Mbps; capture: avg {avgGap}ms / max {maxGap}ms; pipeline: {pipelineMs:F1} ms; decode: {decodeMs:F1} ms; queue: {queued}; dropped: {dropped}; udp: sent {udpSent} dropped {udpDropped}; encoder: {encoder}; quality: {preset.Label} ({preset.Width}x{preset.Height})";
+        }
+        catch (Exception ex) {
+            // Статистика не должна ронять приложение (гонка с рестартом пайплайна).
+            CrashLog.Write("stats timer: " + ex);
+        }
+    }
+
+    // Пункты меню "Качество" указывают качество видеовывода от лучшего к худшему:
+    // 1080p ... 144p (разрешение + CRF из FFMPEGProcessService.QualityPresets).
+    // Активный пункт подсвечивается.
+    private void BindQualityButtons() {
+        Bind(btn_quality_1080p, 0);
+        Bind(btn_quality_720p, 1);
+        Bind(btn_quality_480p, 2);
+        Bind(btn_quality_360p, 3);
+        Bind(btn_quality_240p, 4);
+        Bind(btn_quality_144p, 5);
+
+        // Качество по умолчанию - 1080p (лучшее); подсветить активный пункт.
+        HighlightQualityButton(btn_quality_1080p);
+    }
+
+    private void Bind(System.Windows.Controls.Button button, int presetIndex) {
+        button.Click += (obj, args) => {
+            if (_restarting) {
+                return;
+            }
+            _restarting = true;
+            try {
+                currentQuality = presetIndex;
+                HighlightQualityButton(button);
+                FFMPEGProcessService.QualityPreset preset = FFMPEGProcessService.QualityPresets[presetIndex];
+                expander_screen_quality.IsExpanded = false;
+                RestartVideoStream(preset);
+            }
+            catch (Exception ex) {
+                // Ошибка рестарта не должна ронять приложение.
+                CrashLog.Write("quality click: " + ex);
+                debug.Text = "quality error: " + ex.Message;
+            }
+            finally {
+                _restarting = false;
+            }
+        };
+    }
+
+    private void HighlightQualityButton(System.Windows.Controls.Button button) {
+        if (activeQualityButton != null) {
+            activeQualityButton.BorderBrush = Brushes.Transparent;
+            activeQualityButton.BorderThickness = new System.Windows.Thickness(0);
+        }
+        activeQualityButton = button;
+        button.BorderBrush = new SolidColorBrush(
+            Color.FromRgb(0x00, 0x78, 0xD4));
+        button.BorderThickness = new System.Windows.Thickness(2);
+    }
 }
