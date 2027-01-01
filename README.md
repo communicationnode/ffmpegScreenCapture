@@ -26,8 +26,10 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
 | **Jpeg Screen** | `Views/Pages/ScreenTranslation` | raw RGB24 → JPEG (ImageSharp) → кадр |
 | **UDP Video** | `Views/Pages/UdpVideoPage` | приём H.264 по UDP → сборка access units → `LowLatencyH264Decoder` → `WriteableBitmap` |
 
-Дополнительно продюсер Video Screen **вещает закодированный H.264-поток по UDP
-в LAN** (broadcast/unicast), а страница UDP Video его принимает и декодирует —
+Дополнительно продюсер Video Screen **вещает закодированный H.264-поток в LAN
+двумя раздами**: своим протоколом H.264/UDP (порт 41999 — для страницы
+UDP Video) и MPEG-TS/UDP для VLC (порт 42000, `udp://@:42000` — см. раздел
+5.1). Страница UDP Video принимает первый разряд и декодирует его —
 замкнутый end-to-end контур «захват → кодирование → LAN → декодирование → рендер»
 внутри одного приложения.
 
@@ -52,8 +54,11 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
   каждый: `preset p1/ll`, `tune ull`, `zerolatency`, `rc-lookahead=0`).
   NV12 выбран вместо планарного YUV420P — HW-энкодеры некорректно читали
   YUV420P (вертикальные полосы); NV12 это устранило.
-- Пакеты энкодера (**Annex-B, один access unit**) отдаются подписчику
-  `OnH264Packet(data, size, keyframe, captureTicks)` — **без мультиплексора и без FFME**.
+- Пакеты энкодера (**Annex-B, один access unit**) раздаются трём подписчикам
+  (`OnH264Packet` в `VideoCatcher`): локальному `LowLatencyH264Decoder`,
+  UDP-передатчику своего протокола (41999) и MPEG-TS-паблишеру для VLC
+  (42000, если разрешён в настройках). Никакого пре-буфера и ожидания пробинга —
+  первый кадр идёт сразу; вызовы сериализованы, паблишеры можно звать из разных потоков.
 - pts кадров выставляется по **wallClock реального времени**
   (`ElapsedMilliseconds * captureFps / 1000`), `gop_size = fps` — поток
   синхронизирован с реальным временем.
@@ -66,8 +71,8 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
   (разрешение + CRF в `FFMPEGProcessService.QualityPresets`); размеры чётные,
   апскейл выше источника не выполняется.
 - Строка статистики (обновление 1 раз/с): `fps, encFps, frame kb, bitrate,
-  capture avg/max gap, pipeline ms, decode ms, queue, dropped, udp sent/dropped,
-  encoder, quality`.
+  capture avg/max gap, pipeline ms, decode ms, queue, dropped, udp sent pkts /
+  dropped, vlc on|off + pkts/dgram/err, encoder, quality`.
 
 ### 3. Jpeg Screen — raw → JPEG
 - `FFMPEGProcessService` в режиме `RawVideo` (1600x900) отдаёт плотные RGB24-кадры;
@@ -152,7 +157,8 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
   все дейтаграммы кратны 188 байт с sync 0x47, H.264 320x240 (PASS).
 
 ### 6. Рендер и отладка
-- Все видеовыходы — событийный рендер: `FrameReady`/`FrameReceived` → коалесинг →
+- Все видеовыходы — событийный рендер: `FrameReady` (локальный/UDP-декодер) или
+  `PacketReceived` (приём на странице) → коалесинг →
   `Dispatcher.BeginInvoke(Render)` → копия в `WriteableBitmap` (Bgr24).
 - `Services/CrashLog` — `crashlog.txt` с таймстампами; обработчики
   `AppDomain.UnhandledException`, `TaskScheduler.UnobservedTaskException`,
@@ -196,6 +202,13 @@ UI построен на **WPF-UI (Fluent)**: навигация по стран
 - [x] UDP LAN транспорт закодированного H.264 (Annex-B, фрагментация по MTU,
    переиспользуемые буферы, сырой Socket, восстановление по `FrameId`/`PacketLost`).
 - [x] GUI-страница «UDP Video»: приём H.264 → `LowLatencyH264Decoder` → `WriteableBitmap`.
+- [x] Доп. LAN-трансляция для VLC (MPEG-TS over UDP, `udp://@:42000`):
+    `LanMpegTsPublisher` (avformat "mpegts" + кастомный AVIO write-callback
+    прямо в UDP-сокет, 7 TS-пакетов в дейтаграмме, `avio_flush` на кадр,
+    PTS/DTS 90 кГц), включение/выключение на лету, адресация broadcast/unicast,
+    сохранение настроек в `%LocalAppData%\ComChat\settings.json`.
+- [x] Скан LAN-устройств в Settings (`LanDeviceScanner`: ping-sweep /24 +
+    таблица ARP + обратный DNS) — выбор IP-получателя кликом по списку.
 - [x] Диагностика: crashlog.txt, необработанные исключения, статистические строки,
    приоритет процесса Normal.
    
